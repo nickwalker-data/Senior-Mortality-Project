@@ -6,9 +6,9 @@
     "New York City (state_code 'YC') is reported separately from New York (NY); New York State = NY + YC.",
     "age_group values include the word 'years' (e.g. '65-74 years', '85 years and older'); 65+ = three groups.",
     "2023 is a partial year (CDC reporting lag).",
-    "2020 has 53 MMWR weeks, inflating 2020 annual totals ~2% vs a 52-week year.",
+    "MMWR years can have 52 or 53 weeks, which affects annual totals.",
     "year is the MMWR (CDC epidemiological) year, not the calendar year of week_ending_date: week ending 2021-01-02 belongs to year 2020.",
-    "Puerto Rico (PR) is included: 52 state codes excluding US and YC = 50 states + DC + PR."
+    "Puerto Rico is included alongside the 50 states and DC."
   ],
   "questions": [
     {

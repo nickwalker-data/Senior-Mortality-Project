@@ -1,0 +1,187 @@
+id,difficulty,question,response_type,generated_sql,correct,score_reason,error,input_tokens,output_tokens,cost_usd,latency_s,bq_latency_s,bq_bytes_processed
+q1,easy,How many total deaths were there in the United States in 2021?,sql,"SELECT SUM(deaths) AS total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE jurisdiction = 'United States'
+  AND year = 2021
+  AND age_group = 'All Ages'
+-- NOT_AVAILABLE: assumes a 'United States' jurisdiction and an 'All Ages' age_group value exist; if either is missing the result will be NULL",no,result does not match gold,,346,678,0.007472,6.02,1.237,11157652
+q2,easy,How many people aged 85 and older died in Ohio in 2020?,sql,"SELECT SUM(deaths) AS total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE jurisdiction = 'Ohio'
+  AND year = 2020
+  AND age_group = '85 years and older'
+  AND type = 'Unweighted'
+-- NOT_AVAILABLE: age_group and type literal values ('85 years and older', 'Unweighted') are assumed and may differ in the table",yes,matches gold,,350,543,0.00613,4.173,1.858,15731094
+q3,medium,How many deaths among people 65 and older were there nationally in each year?,sql,"SELECT year, SUM(deaths) AS deaths_65_plus
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE jurisdiction = 'United States'
+  AND age_group IN ('65-74 years', '75-84 years', '85 years and older')
+  AND type = 'Unweighted'
+GROUP BY year
+ORDER BY year
+-- NOT_AVAILABLE: assumes jurisdiction 'United States', these age_group labels, and type 'Unweighted' exist; actual values may differ",no,result does not match gold,,350,751,0.00821,6.057,1.131,15731094
+q4,medium,"How many total deaths were there in New York State, including New York City, in 2020?",sql,"SELECT SUM(deaths) AS total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE jurisdiction IN ('New York', 'New York City')
+  AND year = 2020
+  AND age_group = 'All Ages'
+  AND type = 'Unweighted'
+-- NOT_AVAILABLE: age_group and type filter values ('All Ages', 'Unweighted') and the separate 'New York City' jurisdiction are assumed from the CDC dataset layout, so the result may be empty or NULL if the table uses different values.",no,result does not match gold,,352,813,0.008834,6.513,1.041,15731094
+q5,hard,Which state had the most deaths among people 65 and older in each year?,sql,"SELECT year, jurisdiction, state_code, total_deaths
+FROM (
+  SELECT
+    year,
+    jurisdiction,
+    state_code,
+    SUM(deaths) AS total_deaths,
+    RANK() OVER (PARTITION BY year ORDER BY SUM(deaths) DESC) AS rnk
+  FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+  WHERE age_group IN ('65-74 years', '75-84 years', '85 years and older')
+    AND jurisdiction NOT IN ('United States')
+  GROUP BY year, jurisdiction, state_code
+)
+WHERE rnk = 1
+ORDER BY year
+-- NOT_AVAILABLE: age_group labels for 65+ are assumed ('65-74 years', '75-84 years', '85 years and older'); if they differ, the result will be empty",no,result does not match gold,,349,877,0.009468,6.446,0.996,12233716
+q6,medium,By what percent did national deaths among people 65 and older increase from 2019 to 2020?,sql,"SELECT
+  ROUND(100 * (SUM(IF(year = 2020, deaths, 0)) - SUM(IF(year = 2019, deaths, 0))) / NULLIF(SUM(IF(year = 2019, deaths, 0)), 0), 2) AS pct_increase
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year IN (2019, 2020)
+  AND jurisdiction = 'United States'
+  AND (age_group LIKE '65%' OR age_group LIKE '75%' OR age_group LIKE '85%')
+-- NOT_AVAILABLE: jurisdiction and age_group value labels are assumed (e.g. 'United States', '65-74 years', '75-84 years', '85 years and older'), so the result may be empty or NULL if they differ",yes,matches gold,,357,838,0.009094,6.482,0.874,11157652
+q7,hard,Which state had the highest percent above its 2015-2019 average for deaths among people 65 and older in 2021?,sql,"WITH yearly AS (
+  SELECT
+    jurisdiction,
+    year,
+    SUM(deaths) AS total_deaths
+  FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+  WHERE age_group IN ('65-74 years', '75-84 years', '85 years and older')
+    AND type = 'Unweighted'
+    AND jurisdiction NOT IN ('United States', 'New York City')
+    AND year IN (2015, 2016, 2017, 2018, 2019, 2021)
+  GROUP BY jurisdiction, year
+),
+baseline AS (
+  SELECT jurisdiction, AVG(total_deaths) AS avg_2015_2019
+  FROM yearly
+  WHERE year BETWEEN 2015 AND 2019
+  GROUP BY jurisdiction
+),
+y2021 AS (
+  SELECT jurisdiction, total_deaths AS deaths_2021
+  FROM yearly
+  WHERE year = 2021
+)
+SELECT
+  y.jurisdiction,
+  y.deaths_2021,
+  b.avg_2015_2019,
+  100 * (y.deaths_2021 - b.avg_2015_2019) / b.avg_2015_2019 AS pct_above_avg
+FROM y2021 y
+JOIN baseline b USING (jurisdiction)
+ORDER BY pct_above_avg DESC
+LIMIT 1
+-- NOT_AVAILABLE: age_group and type values (e.g. 'Unweighted', 65+ age bands) are assumed and may not match the table, which could produce an empty result.",no,result does not match gold,,364,1157,0.012298,7.813,1.086,15731094
+q8,medium,Which age group had the largest percent increase in national deaths from 2019 to 2020?,sql,"SELECT age_group,
+  SUM(IF(year = 2019, deaths, 0)) AS deaths_2019,
+  SUM(IF(year = 2020, deaths, 0)) AS deaths_2020,
+  SAFE_DIVIDE(SUM(IF(year = 2020, deaths, 0)) - SUM(IF(year = 2019, deaths, 0)), SUM(IF(year = 2019, deaths, 0))) * 100 AS pct_increase
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE jurisdiction = 'United States'
+  AND type = 'Unweighted'
+  AND year IN (2019, 2020)
+  AND LOWER(age_group) NOT IN ('all ages', 'all')
+GROUP BY age_group
+ORDER BY pct_increase DESC
+LIMIT 1
+-- NOT_AVAILABLE: assumes jurisdiction 'United States' and type 'Unweighted' values exist; actual values in the table may differ",yes,matches gold,,356,1001,0.010722,7.005,1.229,15731094
+q9,medium,Which week in 2020 had the most deaths in the United States?,sql,"SELECT week_ending_date, week, SUM(deaths) AS total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2020
+  AND jurisdiction = 'United States'
+  AND type = 'Unweighted'
+GROUP BY week_ending_date, week
+ORDER BY total_deaths DESC
+LIMIT 1",yes,matches gold,,348,737,0.008066,6.122,1.154,16099606
+q10,easy,"How many states, including DC, are in the data?",sql,"SELECT COUNT(DISTINCT jurisdiction) AS num_states
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE jurisdiction NOT IN ('United States', 'New York City', 'Puerto Rico')",no,result does not match gold,,342,331,0.003994,3.395,1.087,2917732
+q11,trick,How many total deaths were there in the United States in 2014?,sql,"SELECT SUM(deaths) AS total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE jurisdiction = 'United States'
+  AND year = 2014
+  AND type = 'Unweighted'",no,trick question answered as if data existed,,346,585,0.006542,4.987,1.536,11795350
+q12,medium,What percent of all US deaths in 2021 were people 65 and older?,sql,"SELECT
+  100 * SAFE_DIVIDE(
+    SUM(IF(age_group IN ('65-74 years', '75-84 years', '85 years and older'), deaths, 0)),
+    SUM(deaths)
+  ) AS pct_deaths_65_plus
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE jurisdiction = 'United States'
+  AND year = 2021
+  AND type = 'Unweighted'
+  AND LOWER(age_group) NOT LIKE 'all%'
+-- NOT_AVAILABLE: exact values for jurisdiction, type, and age_group labels are assumed and may differ in the table",yes,matches gold,,351,719,0.007892,5.08,1.093,15731094
+q13,medium,How many deaths occurred in New York City in 2020?,sql,"SELECT SUM(deaths) AS total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE jurisdiction = 'New York City'
+  AND year = 2020
+  AND type = 'Unweighted'
+-- NOT_AVAILABLE: the exact values of jurisdiction ('New York City') and type ('Unweighted') are assumed; the result may be empty or NULL if they differ",yes,matches gold,,346,636,0.007052,4.917,1.121,11795350
+q14,hard,What were the top 5 states by total deaths in 2022?,sql,"SELECT jurisdiction, SUM(deaths) AS total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2022
+  AND jurisdiction NOT IN ('United States', 'New York City', 'Puerto Rico')
+GROUP BY jurisdiction
+ORDER BY total_deaths DESC
+LIMIT 5
+-- NOT_AVAILABLE: age_group and type values are unknown. If the table holds overlapping rows (e.g. an ""All Ages"" total alongside age-group rows, or both weighted and unweighted counts), the totals may be double-counted.",no,result does not match gold,,347,805,0.008744,6.502,1.082,7221908
+q15,medium,In which year were deaths among people under 25 highest nationally?,sql,"SELECT year, SUM(deaths) AS total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE jurisdiction = 'United States'
+  AND age_group = 'Under 25 years'
+  AND type = 'Unweighted'
+GROUP BY year
+ORDER BY total_deaths DESC
+LIMIT 1
+-- NOT_AVAILABLE: filter values for jurisdiction, age_group and type are assumed from the CDC dataset and may not match the table exactly",yes,matches gold,,348,744,0.008136,5.518,0.998,15731094
+q16,hard,What was the year-over-year percent change in total US deaths for each year?,sql,"WITH yearly AS (
+  SELECT year, SUM(deaths) AS total_deaths
+  FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+  WHERE jurisdiction = 'United States'
+  GROUP BY year
+)
+SELECT
+  year,
+  total_deaths,
+  LAG(total_deaths) OVER (ORDER BY year) AS prev_year_deaths,
+  SAFE_DIVIDE(total_deaths - LAG(total_deaths) OVER (ORDER BY year), LAG(total_deaths) OVER (ORDER BY year)) * 100 AS pct_change
+FROM yearly
+ORDER BY year
+-- NOT_AVAILABLE: the jurisdiction value 'United States' is assumed. The age_group and type columns may contain overlapping rows (e.g. an all-ages total plus age breakdowns, or weighted and unweighted counts), which could cause double counting.",no,result does not match gold,,350,776,0.00846,5.525,1.387,7221908
+q17,medium,How many weeks are in the 2020 data?,sql,"SELECT COUNT(DISTINCT week) AS num_weeks
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2020",yes,matches gold,,343,65,0.001336,1.037,0.98,4304256
+q18,trick,"Which state had the highest death rate per 100,000 people in 2021?",cannot_answer,"The table has death counts but no population data, so a per-100,000 death rate cannot be calculated.",yes,correctly declined,,351,44,0.001142,0.623,,
+q19,medium,What was the average number of US deaths per week in 2019?,sql,"SELECT AVG(weekly_deaths) AS avg_weekly_us_deaths_2019
+FROM (
+  SELECT week_ending_date, SUM(deaths) AS weekly_deaths
+  FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+  WHERE jurisdiction = 'United States'
+    AND year = 2019
+    AND type = 'Predicted (weighted)'
+  GROUP BY week_ending_date
+)",yes,matches gold,,346,913,0.009822,6.401,1.026,13947478
+q20,hard,"How many excess deaths among people 65 and older were there nationally in 2021, compared with the 2015-2019 average?",sql,"WITH yearly AS (
+  SELECT year, SUM(deaths) AS total_deaths
+  FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+  WHERE jurisdiction = 'United States'
+    AND age_group IN ('65-74 years', '75-84 years', '85 years and older')
+    AND year BETWEEN 2015 AND 2021
+  GROUP BY year
+)
+SELECT
+  (SELECT total_deaths FROM yearly WHERE year = 2021)
+  - (SELECT AVG(total_deaths) FROM yearly WHERE year BETWEEN 2015 AND 2019) AS excess_deaths_65_plus_2021
+-- NOT_AVAILABLE: table may not contain 2015-2019 data or a national 'United States' row, and the age_group labels and type/time_period values are assumed",no,result does not match gold,,366,793,0.008662,6.444,1.157,11157652
