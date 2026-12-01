@@ -69,6 +69,60 @@ python cdc_trend_analysis.py
 
 For the dbt layer: `pip install dbt-bigquery`, set up a BigQuery service-account profile in `~/.dbt/profiles.yml` (kept outside this repo), then from `cdc_dbt/` run `dbt build`.
 
+## Text-to-SQL evaluation
+
+`text_to_sql/run_eval.py` measures how well Claude models answer plain-English questions about the BigQuery table `CDC.weekly_deaths_plain`. It also measures how much short data documentation helps.
+
+- **Eval set:** `text_to_sql/eval_set.json` has 20 questions: 3 easy, 10 medium, 5 hard and 2 trick questions that the data can't answer. Each has gold SQL and a verified answer. Most contain a known data trap: every week appears twice (weighted and unweighted), the national row must be excluded from state sums, NYC is reported apart from New York, age labels include "years", and 2020 has 53 weeks.
+- **Prompt:** the model gets only the table's column names and types plus the question. It must reply with one BigQuery query or `CANNOT_ANSWER: <reason>`. `--with-notes` also gives it 8 one-line data notes.
+- **Safety:** every query is dry-run first. Anything that isn't a single SELECT, or would scan more than 100 MB, is refused. The real query runs with `maximum_bytes_billed` set to 100 MB.
+- **Scoring:**
+  - Results are compared with the gold answer as sets of rows, ignoring row order, column names and extra columns.
+  - Numbers match within 0.5%, or if they round to the gold value at 1 decimal. Years must match exactly.
+  - State names count as matching state codes.
+  - A trick question counts as correct only if the model declines, or returns an empty or NULL result marked `-- NOT_AVAILABLE`.
+- **Output:** a CSV per run in `text_to_sql/results/` with, for each question, the SQL, correct yes/no, a preview of the result, tokens, estimated cost and latency.
+
+### Run it
+
+```
+pip install -r text_to_sql/requirements.txt
+python text_to_sql/run_eval.py --self-test                      # offline scorer checks, no API calls
+python text_to_sql/run_eval.py --model claude-sonnet-5-5        # default model
+python text_to_sql/run_eval.py --model claude-haiku-4-5 --with-notes
+python text_to_sql/run_eval.py --rescore text_to_sql/results/<run>.csv   # re-run saved SQL, no Claude calls
+```
+
+Credentials come from a `.env` file in the repo root, which is git-ignored. It holds `ANTHROPIC_API_KEY` and `GOOGLE_APPLICATION_CREDENTIALS`, which points to a BigQuery service-account key kept outside the repo. Other options: `--limit N`, `--ids q1,q5`, `--effort`.
+
+### Results (Dec 1, 2026)
+
+| | Sonnet 5.5, no notes | Sonnet 5.5, notes | Haiku 4.5, no notes | Haiku 4.5, notes |
+| --- | --- | --- | --- | --- |
+| **Overall** | 12/20 (60%) | **19/20 (95%)** | 3/20 (15%) | 12/20 (60%) |
+| Easy | 2/3 | 3/3 | 0/3 | 2/3 |
+| Medium | 8/10 | 10/10 | 2/10 | 7/10 |
+| Hard | 1/5 | 5/5 | 0/5 | 2/5 |
+| Trick | 1/2 | 1/2 | 1/2 | 1/2 |
+| Total cost (20 questions) | $0.152 | $0.121 | $0.016 | $0.022 |
+| Avg latency per question | 5.35s | 3.66s | 1.26s | 1.27s |
+
+Scores come from the `*_rescored.csv` files.
+
+### Key findings
+
+1. **Data documentation matters more than anything else tested.** Eight one-line notes raised Sonnet 5.5 from 60% to 95% and Haiku 4.5 from 15% to 60%. For Sonnet, the notes run was also cheaper and faster.
+2. **The bigger model is worth it when accuracy matters.** Haiku 4.5 with notes only matches Sonnet 5.5 without notes. Haiku is 5–10× cheaper and 3–4× faster, but it still invents age labels, declines answerable questions, and averages weekly rows before adding them up per week.
+3. **Most failures are data traps, not SQL mistakes.** Without notes, the models wrote valid SQL but guessed values they couldn't see, such as `type = 'Unweighted'` or an `age_group` of `'All Ages'` that doesn't exist. Or they skipped the `type` filter and counted every death twice. No run flagged that 2014 (q11) isn't in the data.
+
+### Limitations
+
+- **Small eval set:** 20 questions, and some categories have only 2–5. One question moves accuracy by 5 points.
+- **One run per setup.** Outputs vary between runs: Sonnet's q1 without notes passed in a 2-question trial run and failed in the full run. Treat differences of a question or two as noise.
+- **The scorer was fixed after the first runs.** Three fixes were made: state names now count as matching codes, `'Puerto Rico'` is accepted as excluding PR on q10, and SQL is taken from inside a markdown code fence. Every run was re-scored with the final scorer from its saved SQL, so all 4 columns are scored the same way. The raw first-pass CSVs are kept next to the rescored ones.
+- **The `NOT_AVAILABLE` instruction isn't working.** On q11 every run returned a NULL result without the `-- NOT_AVAILABLE` comment, so trick-question scores reflect the prompt as much as the model.
+- **Strict about supporting values.** If the gold answer includes a supporting number, the model's result must include it. For example, Haiku's q8 named the right age group but left out the percent, and was marked wrong.
+
 ## Data source
 
 CDC, *Weekly Counts of Deaths by Jurisdiction and Age* (dataset `y5bj-9g5w`),
@@ -87,4 +141,5 @@ CDC, *Weekly Counts of Deaths by Jurisdiction and Age* (dataset `y5bj-9g5w`),
 - [x] dbt models and data tests on BigQuery
 - [ ] Tableau / Power BI dashboard on the dbt marts
 - [x] Scheduled runs with GitHub Actions (daily `dbt build` with all data tests; first green run Nov 17, 2026)
+- [x] Text-to-SQL evaluation harness (Claude models, with and without data notes)
 - [ ] Natural-language question → SQL tool over the BigQuery tables
