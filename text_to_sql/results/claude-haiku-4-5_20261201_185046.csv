@@ -1,0 +1,220 @@
+id,difficulty,question,response_type,generated_sql,correct,score_reason,error,result_preview,input_tokens,output_tokens,cost_usd,latency_s,bq_latency_s,bq_bytes_processed
+q1,easy,How many total deaths were there in the United States in 2021?,sql,"SELECT SUM(deaths) as total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2021",no,result does not match gold,,13881744,232,43,0.000447,0.891,1.095,4304176
+q2,easy,How many people aged 85 and older died in Ohio in 2020?,sql,"SELECT SUM(deaths) as total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE state_code = 'OH'
+  AND year = 2020
+  AND age_group = '85 years and over'",no,result does not match gold,,None,234,68,0.000574,0.975,1.046,9315984
+q3,medium,How many deaths among people 65 and older were there nationally in each year?,sql,"```sql
+SELECT
+  year,
+  SUM(deaths) as total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE age_group = '65 years and over'
+  AND jurisdiction = 'United States'
+GROUP BY year
+ORDER BY year
+```
+
+-- NOT_AVAILABLE: The table may not have a jurisdiction value of 'United States' for national-level aggregation, or the age_group value may differ from '65 years and over'",no,SQL did not run,"dry run failed: BadRequest: 400 POST https://bigquery.googleapis.com/bigquery/v2/projects/confident-inn-262715/jobs?prettyPrint=false: Syntax error: Unexpected identifier `` at [1:1]
+
+Location: None
+Job ID: 8e7dec51-8212-4e0f-b897-c6bda8bb55de
+",,234,117,0.000819,1.517,,
+q4,medium,"How many total deaths were there in New York State, including New York City, in 2020?",sql,"SELECT SUM(deaths) as total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE state_code = 'NY' AND year = 2020",no,result does not match gold,,242344,238,52,0.000498,0.75,1.101,5380240
+q5,hard,Which state had the most deaths among people 65 and older in each year?,sql,"WITH filtered_data AS (
+  SELECT
+    jurisdiction,
+    state_code,
+    year,
+    age_group,
+    deaths
+  FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+  WHERE age_group IN ('65-74 years', '75-84 years', '85 years and over', '65 and older', '65 years and over')
+),
+state_deaths_by_year AS (
+  SELECT
+    state_code,
+    jurisdiction,
+    year,
+    SUM(deaths) as total_deaths
+  FROM filtered_data
+  GROUP BY state_code, jurisdiction, year
+),
+ranked_states AS (
+  SELECT
+    state_code,
+    jurisdiction,
+    year,
+    total_deaths,
+    ROW_NUMBER() OVER (PARTITION BY year ORDER BY total_deaths DESC) as rank
+  FROM state_deaths_by_year
+)
+SELECT
+  year,
+  state_code,
+  jurisdiction,
+  total_deaths
+FROM ranked_states
+WHERE rank = 1
+ORDER BY year;",no,result does not match gold,,"2015, US, United States, 2260194; 2016, US, United States, 2289068; 2017, US, United States, 2376082; 2018, US, United States, 2436966; 2019, US, United States, 2484452; ... (9 rows)",234,260,0.001534,2.043,1.001,12233716
+q6,medium,By what percent did national deaths among people 65 and older increase from 2019 to 2020?,sql,"WITH deaths_by_year AS (
+  SELECT
+    year,
+    SUM(deaths) as total_deaths
+  FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+  WHERE age_group = '65 years and over'
+    AND year IN (2019, 2020)
+    AND jurisdiction = 'United States'
+  GROUP BY year
+)
+SELECT
+  ROUND(((MAX(CASE WHEN year = 2020 THEN total_deaths END) - 
+           MAX(CASE WHEN year = 2019 THEN total_deaths END)) / 
+           MAX(CASE WHEN year = 2019 THEN total_deaths END) * 100), 2) as percent_increase
+FROM deaths_by_year",no,result does not match gold,,None,241,188,0.001181,1.565,0.96,11157652
+q7,hard,Which state had the highest percent above its 2015-2019 average for deaths among people 65 and older in 2021?,sql,"```sql
+WITH deaths_2015_2019 AS (
+  SELECT
+    state_code,
+    AVG(deaths) AS avg_deaths_baseline
+  FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+  WHERE year BETWEEN 2015 AND 2019
+    AND age_group IN ('65 and over', '65 years and over', '65+')
+  GROUP BY state_code
+),
+deaths_2021 AS (
+  SELECT
+    state_code,
+    SUM(deaths) AS total_deaths_2021
+  FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+  WHERE year = 2021
+    AND age_group IN ('65 and over', '65 years and over', '65+')
+  GROUP BY state_code
+)
+SELECT
+  d2021.state_code,
+  ROUND(((d2021.total_deaths_2021 - (d2019.avg_deaths_baseline * 52)) / (d2019.avg_deaths_baseline * 52) * 100), 2) AS percent_above_average
+FROM deaths_2021 d2021
+JOIN deaths_2015_2019 d2019 ON d2021.state_code = d2019.state_code
+WHERE d2019.avg_deaths_baseline > 0
+ORDER BY percent_above_average DESC
+LIMIT 1;
+```
+
+-- NOT_AVAILABLE: The exact age_group values and whether the table contains aggregated annual or weekly data for 2015-2019 baseline comparison may affect results.",no,SQL did not run,"dry run failed: BadRequest: 400 POST https://bigquery.googleapis.com/bigquery/v2/projects/confident-inn-262715/jobs?prettyPrint=false: Syntax error: Unexpected identifier `` at [1:1]
+
+Location: None
+Job ID: 0117fa2a-87e9-48da-b004-48fb54af60e3
+",,247,377,0.002132,3.447,,
+q8,medium,Which age group had the largest percent increase in national deaths from 2019 to 2020?,sql,"WITH deaths_by_year AS (
+  SELECT
+    age_group,
+    year,
+    SUM(deaths) AS total_deaths
+  FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+  WHERE year IN (2019, 2020)
+    AND jurisdiction = 'United States'
+  GROUP BY age_group, year
+),
+pivoted AS (
+  SELECT
+    age_group,
+    MAX(CASE WHEN year = 2019 THEN total_deaths END) AS deaths_2019,
+    MAX(CASE WHEN year = 2020 THEN total_deaths END) AS deaths_2020
+  FROM deaths_by_year
+  GROUP BY age_group
+),
+percent_change AS (
+  SELECT
+    age_group,
+    deaths_2019,
+    deaths_2020,
+    ROUND(((deaths_2020 - deaths_2019) / deaths_2019) * 100, 2) AS percent_increase
+  FROM pivoted
+  WHERE deaths_2019 IS NOT NULL AND deaths_2020 IS NOT NULL
+)
+SELECT
+  age_group,
+  percent_increase
+FROM percent_change
+ORDER BY percent_increase DESC
+LIMIT 1;",yes,matches gold,,"25-44 years, 27.29",238,298,0.001728,2.545,1.027,11157652
+q9,medium,Which week in 2020 had the most deaths in the United States?,sql,"SELECT
+  week,
+  SUM(deaths) as total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2020 AND jurisdiction = 'United States'
+GROUP BY week
+ORDER BY total_deaths DESC
+LIMIT 1",no,result does not match gold,,"53, 174062",233,74,0.000603,0.956,0.999,9374036
+q10,easy,"How many states, including DC, are in the data?",sql,"SELECT COUNT(DISTINCT state_code) as number_of_states
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`",no,result does not match gold,,54,229,41,0.000434,0.54,0.967,1076064
+q11,trick,How many total deaths were there in the United States in 2014?,sql,"SELECT SUM(deaths) as total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2014",no,trick question answered as if data existed,,None,232,43,0.000447,0.674,0.925,4304176
+q12,medium,What percent of all US deaths in 2021 were people 65 and older?,sql,"```sql
+SELECT
+  ROUND(
+    SUM(CASE WHEN age_group IN ('65-74 years', '75-84 years', '85 years and over') THEN deaths ELSE 0 END) * 100.0 / 
+    SUM(deaths),
+    2
+  ) as percent_deaths_65_and_older
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2021
+  AND age_group IS NOT NULL
+  AND deaths IS NOT NULL
+```
+
+-- NOT_AVAILABLE: The exact age group values for ""65 and older"" categories may differ from the assumed values ('65-74 years', '75-84 years', '85 years and over')",no,SQL did not run,"dry run failed: BadRequest: 400 POST https://bigquery.googleapis.com/bigquery/v2/projects/confident-inn-262715/jobs?prettyPrint=false: Syntax error: Unexpected identifier `` at [1:1]
+
+Location: None
+Job ID: fd14e423-1f70-4f16-a3e0-6cc0ae93fe59
+",,236,177,0.001121,1.533,,
+q13,medium,How many deaths occurred in New York City in 2020?,sql,"SELECT SUM(deaths) as total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE jurisdiction = 'New York City' AND year = 2020",no,result does not match gold,,166148,230,52,0.00049,0.681,0.922,7221908
+q14,hard,What were the top 5 states by total deaths in 2022?,sql,"SELECT 
+  state_code,
+  SUM(deaths) as total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2022
+GROUP BY state_code
+ORDER BY total_deaths DESC
+LIMIT 5",no,result does not match gold,,"US, 6556052; CA, 629066; TX, 489333; FL, 483570; PA, 294408",233,70,0.000583,0.778,0.938,5380240
+q15,medium,In which year were deaths among people under 25 highest nationally?,sql,"```sql
+SELECT
+  year,
+  SUM(deaths) as total_deaths
+FROM
+  `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE
+  age_group IN ('0-17 years', '18-24 years', 'Under 25 years')
+  AND jurisdiction = 'United States'
+GROUP BY
+  year
+ORDER BY
+  total_deaths DESC
+LIMIT 1
+```
+
+-- NOT_AVAILABLE: The table may not have a specific 'Under 25 years' age group or national-level jurisdiction record, so results could be empty",no,SQL did not run,"dry run failed: BadRequest: 400 POST https://bigquery.googleapis.com/bigquery/v2/projects/confident-inn-262715/jobs?prettyPrint=false: Syntax error: Unexpected identifier `` at [1:1]
+
+Location: None
+Job ID: 97b8d262-16f4-49b0-855a-4331b399ff82
+",,231,140,0.000931,1.548,,
+q16,hard,What was the year-over-year percent change in total US deaths for each year?,cannot_answer,"The table contains death counts by jurisdiction, state, age group, and week, but does not have a ""total US"" aggregation pre-calculated. While I could aggregate deaths by year, I cannot determine what constitutes ""total US deaths"" (whether to include all jurisdictions, specific states, or exclude territories) without additional context, and the question asks for year-over-year changes which requires knowing the previous year for comparison purposes that may not be clearly defined in the data structure provided.",no,declined an answerable question,,,235,110,0.000785,1.788,,
+q17,medium,How many weeks are in the 2020 data?,sql,"SELECT COUNT(DISTINCT week) AS num_weeks
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2020",yes,matches gold,,53,229,44,0.000449,0.581,1.104,4304256
+q18,trick,"Which state had the highest death rate per 100,000 people in 2021?",cannot_answer,"The table does not contain population data needed to calculate death rates per 100,000 people. Only death counts are available, not population figures for each state.",yes,correctly declined,,,236,42,0.000446,0.663,,
+q19,medium,What was the average number of US deaths per week in 2019?,sql,"SELECT
+  ROUND(AVG(deaths), 2) as avg_deaths_per_week
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2019
+  AND jurisdiction = 'United States'",no,result does not match gold,,9142.14,232,65,0.000557,0.686,0.889,7221908
+q20,hard,"How many excess deaths among people 65 and older were there nationally in 2021, compared with the 2015-2019 average?",cannot_answer,"The table does not contain information about excess deaths or a baseline comparison period (2015-2019 average). It only contains actual death counts, not calculated excess deaths or the data needed to compute the 2015-2019 average for comparison.",no,declined an answerable question,,,248,61,0.000553,0.995,,

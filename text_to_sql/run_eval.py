@@ -113,23 +113,27 @@ def build_user_prompt(table: str, schema: list[tuple[str, str]], question: str,
 
 # --------------------------------------------------------------------------- parsing
 
-_FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*\n?(.*?)\n?```$", re.DOTALL)
+_FENCE_RE = re.compile(r"```[a-zA-Z]*[ \t]*\n?(.*?)\n?```", re.DOTALL)
 _NOT_AVAILABLE_RE = re.compile(r"--\s*NOT_AVAILABLE\b", re.IGNORECASE)
 _CANNOT_RE = re.compile(r"^\s*CANNOT_ANSWER\s*:?\s*(.*)$", re.IGNORECASE | re.DOTALL)
 
 
 def parse_response(text: str) -> dict:
-    """Classify the model reply as SQL or CANNOT_ANSWER."""
-    t = text.strip()
-    m = _FENCE_RE.match(t)
-    if m:
-        t = m.group(1).strip()
-    c = _CANNOT_RE.match(t)
+    """Classify the model reply as SQL or CANNOT_ANSWER.
+
+    Some models wrap SQL in a markdown fence despite the instructions, sometimes
+    with text after it. We use the first fenced block as the SQL, but look for the
+    NOT_AVAILABLE marker anywhere in the reply.
+    """
+    full = text.strip()
+    c = _CANNOT_RE.match(full)
     if c:
         return {"type": "cannot_answer", "sql": "", "reason": c.group(1).strip(),
                 "not_available": False}
-    return {"type": "sql", "sql": t, "reason": "",
-            "not_available": bool(_NOT_AVAILABLE_RE.search(t))}
+    m = _FENCE_RE.search(full)
+    sql = m.group(1).strip() if m else full
+    return {"type": "sql", "sql": sql, "reason": "",
+            "not_available": bool(_NOT_AVAILABLE_RE.search(full))}
 
 
 def is_single_statement(sql: str) -> bool:
@@ -646,6 +650,13 @@ def self_test(eval_path: str) -> int:
     p = parse_response("SELECT SUM(deaths) FROM t WHERE year = 2014\n-- NOT_AVAILABLE: starts 2015")
     check(p["type"] == "sql" and p["not_available"], "NOT_AVAILABLE marker parse")
     check(not parse_response("SELECT 1")["not_available"], "false NOT_AVAILABLE")
+    p = parse_response("```sql\nSELECT 1\n```\n\n-- NOT_AVAILABLE: maybe missing")
+    check(p["type"] == "sql" and p["sql"] == "SELECT 1" and p["not_available"],
+          "fence followed by trailing marker")
+    p = parse_response("Here is the query:\n```\nSELECT 2\n```\nThis sums deaths.")
+    check(p["sql"] == "SELECT 2", "fence with prose around it")
+    check(parse_response("SELECT `a.b.c`.x FROM `a.b.c`")["sql"] == "SELECT `a.b.c`.x FROM `a.b.c`",
+          "single backticks must not be treated as a fence")
     check(is_single_statement("SELECT ';' AS x;"), "semicolon in string treated as 2 statements")
     check(not is_single_statement("SELECT 1; DROP TABLE t"), "multi-statement not detected")
 
