@@ -69,6 +69,22 @@ python cdc_trend_analysis.py
 
 For the dbt layer: `pip install dbt-bigquery`, set up a BigQuery service-account profile in `~/.dbt/profiles.yml` (kept outside this repo), then from `cdc_dbt/` run `dbt build`.
 
+## Query optimization (BigQuery)
+
+Most queries against this data filter by year, then by state and age group, so I tested table design against that pattern. I ran the same queries on an unoptimized table, a table partitioned by year (`RANGE_BUCKET`), and a table partitioned by year and clustered by `state_code, age_group`, and compared **bytes processed** in BigQuery's job details.
+
+| Query | Table size | No optimization | Partitioned | Partitioned + clustered |
+|---|---|---|---|---|
+| One state, one year (Ohio, 2021) | 269K rows | 13.9 MB | | 1.6 MB (8.6x) |
+| One age group, all years (85+) | 269K rows | 12.8 MB | | 12.8 MB (no gain) |
+| One state, one year (Ohio, 2021) | 27M rows (100x copy) | 513.1 MB | 59.6 MB (8.6x) | **8.6 MB (60x)** |
+
+What it showed:
+- Partitioning by year cut bytes scanned 8.6x at both sizes, but only for queries that filter on year. The all-years 85+ query read the same amount either way.
+- Clustering added nothing at 269K rows, because each yearly partition fits in a single storage block. At 27M rows it cut a further 6.9x on top of partitioning.
+- Correctness: both tables have identical row counts (269,016) and the same checksum, and an `EXCEPT DISTINCT` comparison of yearly totals returned 0 rows.
+- BigQuery bills on-demand queries by bytes scanned, so at production scale these reductions are direct cost savings.
+
 ## Text-to-SQL evaluation
 
 `text_to_sql/run_eval.py` measures how well Claude models answer plain-English questions about the BigQuery table `CDC.weekly_deaths_plain`. It also measures how much short data documentation helps.
@@ -139,7 +155,7 @@ CDC, *Weekly Counts of Deaths by Jurisdiction and Age* (dataset `y5bj-9g5w`),
 - [x] BigQuery load and baseline SQL
 - [x] Trend baseline, excess deaths and chart
 - [x] dbt models and data tests on BigQuery
-- [ ] Tableau / Power BI dashboard on the dbt marts
+- [x] Tableau Public dashboard on the dbt marts ([view it](https://public.tableau.com/app/profile/nicholas.walker1070/viz/SeniorMortalityShift/Dashboard))
 - [x] Scheduled runs with GitHub Actions (daily `dbt build` with all data tests; first green run Nov 17, 2026)
 - [x] Text-to-SQL evaluation harness (Claude models, with and without data notes)
 - [ ] Natural-language question → SQL tool over the BigQuery tables
