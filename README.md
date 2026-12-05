@@ -28,7 +28,7 @@ shifted toward working-age adults.
 | 1. Extract | `cdc_mortality_pull.py` | Pulls CDC data from the Socrata REST API, aggregating server-side with SoQL so about 48 rows download instead of about 200,000. Cleans it with pandas, merges NYC into NY, and checks a known total (2015, ages 25–44 = 124,889) before saving. Also counts the weeks in each CDC year (52, or 53 for 2020) and writes them to a dbt seed. |
 | 2. Load + SQL | Google BigQuery | Loads both CSVs into BigQuery (dataset `CDC`) and compares deaths with a 2015–2019 baseline using CTEs and joins. |
 | 3. Model | `cdc_trend_analysis.py` | Fits a 2015–2019 linear trend per age group (statsmodels OLS) on deaths scaled to a 52-week basis, projects expected deaths for 2020–2022 scaled to each year's week count, computes excess deaths with NumPy, and charts actual vs expected with matplotlib. |
-| 4. Transform + test | `cdc_dbt/` (dbt on BigQuery) | Rebuilds the analysis as tested SQL models: staging views over the raw tables, an excess-deaths mart that fits the same week-adjusted trend in SQL, a state-level 65+ mart with a within-year rank, and a dashboard mart shaped for Tableau. 43 automated data tests run on every build. |
+| 4. Transform + test | `cdc_dbt/` (dbt on BigQuery) | Rebuilds the analysis as tested SQL models: staging views over the raw tables, an excess-deaths mart that fits the same week-adjusted trend in SQL, a state-level 65+ mart with a within-year rank, and a dashboard mart shaped for Tableau. 58 automated data tests run on every build. |
 
 ### dbt layer
 
@@ -53,7 +53,7 @@ raw (BigQuery dataset CDC)              seed: cdc_weeks_per_year (52/53 weeks)
 
 ### Scheduled runs (GitHub Actions)
 
-`.github/workflows/dbt-daily.yml` runs `dbt build` every day at 6 AM Eastern, on every push that changes the dbt project, and on demand from the Actions tab. If any of the 43 tests fails, the run fails and GitHub flags it. The BigQuery service-account key is stored as the `GCP_SA_KEY` repository secret and written to a temp file only for the run; `cdc_dbt/ci/profiles.yml` reads its path from an environment variable, so no credentials are committed.
+`.github/workflows/dbt-daily.yml` runs `dbt build` every day at 6 AM Eastern, on every push that changes the dbt project, and on demand from the Actions tab. If any of the 58 tests fails, the run fails and GitHub flags it. The BigQuery service-account key is stored as the `GCP_SA_KEY` repository secret and written to a temp file only for the run; `cdc_dbt/ci/profiles.yml` reads its path from an environment variable, so no credentials are committed.
 
 **Outputs:** `us_deaths_by_age_year.csv`, `state_deaths_65plus.csv`,
 `excess_deaths_trend_baseline.csv`, `excess_deaths_by_age.png`,
@@ -68,6 +68,35 @@ python cdc_trend_analysis.py
 ```
 
 For the dbt layer: `pip install dbt-bigquery`, set up a BigQuery service-account profile in `~/.dbt/profiles.yml` (kept outside this repo), then from `cdc_dbt/` run `dbt build`.
+
+## Star schema (weekly grain)
+
+`cdc_dbt/models/marts/star/` models the weekly data as a star schema for BI tools: one fact
+table and three dimensions.
+
+| Table | Grain (one row =) | Rows |
+|---|---|---|
+| `fct_deaths` | one jurisdiction × one MMWR week × one age group (CDC weighted counts) | 131,801 |
+| `dim_state` | one reporting jurisdiction (50 states, DC, PR, NYC as `YC`) | 53 |
+| `dim_date` | one MMWR week (Jan 2015 – Sep 2023) | 454 |
+| `dim_age_group` | one CDC age band | 6 |
+
+The dimensions carry the data's traps so analysts can't fall into them:
+- Only weighted rows are loaded, so totals can't double.
+- The national 'US' row is kept out of the fact table; a test checks the jurisdictions add up to it (within 0.1% per year; actual gap: at most 0.010%).
+- `dim_state.state_group_code` maps NYC (`YC`) to NY, so New York State is one GROUP BY.
+- `dim_date` has MMWR and calendar year side by side, `weeks_in_year` (2020 has 53), and `is_complete_year`.
+- `dim_age_group` has `sort_order` and an `is_65_plus` flag.
+
+Natural keys are used because they're stable and readable here; with changing source codes you'd add surrogate keys.
+
+Tests: unique and not-null keys on every dimension, relationships from the fact to each dimension, a composite-grain uniqueness test, and the national reconciliation test.
+
+What the real table showed (and how the build differs from the original spec):
+- **CDC's national row excludes Puerto Rico.** With PR included, the jurisdictions come in 0.7–0.9% *above* national, so the reconciliation test leaves PR out. PR stays in `fct_deaths` and `dim_state` (`is_territory = true`); filter it out when comparing to US totals.
+- **Small counts are suppressed.** CDC drops jurisdiction × week × age rows with small counts (mostly under 45 in small states). The national row isn't affected, so across all ages (without PR) the jurisdictions sum 0.19–0.32% *below* national. The reconciliation test therefore compares ages 45+, where the gap is 0.001–0.010% per year and the 0.1% tolerance can still catch a missing state.
+- `deaths` is NULL in 7 weighted rows (AK, DC, SD, older age bands). They're kept as NULL, and `SUM` skips them.
+- The source also has a `time_period` column ('2015-2019', '2020', …), which isn't used. 2023 is partial (37 weeks, through Sep 16), so `is_complete_year` is false for it.
 
 ## Query optimization (BigQuery)
 

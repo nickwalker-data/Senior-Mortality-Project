@@ -1,0 +1,40 @@
+version: 2
+
+models:
+  - name: fct_deaths
+    description: "Grain: one jurisdiction x one MMWR week x one age group, CDC 'Predicted (weighted)' counts. National 'US' row excluded (see assert_star_reconciles_to_national)."
+    columns:
+      - name: state_code
+        tests:
+          - not_null
+          - relationships: {to: ref('dim_state'), field: state_code}
+      - name: week_ending_date
+        tests:
+          - not_null
+          - relationships: {to: ref('dim_date'), field: week_ending_date}
+      - name: age_group
+        tests:
+          - not_null
+          - relationships: {to: ref('dim_age_group'), field: age_group}
+
+  - name: dim_state
+    description: "Grain: one reporting jurisdiction. YC (NYC) maps to NY through state_group_code."
+    columns:
+      - name: state_code
+        tests: [unique, not_null]
+
+  - name: dim_date
+    description: "Grain: one MMWR week. mmwr_year can differ from calendar_year; weeks_in_year is 52 or 53."
+    columns:
+      - name: week_ending_date
+        tests: [unique, not_null]
+
+  - name: dim_age_group
+    description: "Grain: one CDC age band, with sort_order and an is_65_plus flag."
+    columns:
+      - name: age_group
+        tests:
+          - unique
+          - not_null
+          - accepted_values:
+              values: ['Under 25 years', '25-44 years', '45-64 years', '65-74 years', '75-84 years', '85 years and older']
