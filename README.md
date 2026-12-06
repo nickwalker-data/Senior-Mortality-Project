@@ -98,6 +98,40 @@ What the real table showed (and how the build differs from the original spec):
 - `deaths` is NULL in 7 weighted rows (AK, DC, SD, older age bands). They're kept as NULL, and `SUM` skips them.
 - The source also has a `time_period` column ('2015-2019', '2020', …), which isn't used. 2023 is partial (37 weeks, through Sep 16), so `is_complete_year` is false for it.
 
+## Incremental loading
+
+`fct_deaths` is an incremental dbt model. Instead of rebuilding every row each day, a run re-processes
+only the last 8 weeks and MERGEs them on the grain key (jurisdiction, week, age group).
+
+- **Why a lookback window, not just "new rows":** CDC revises recent weeks as late death reports
+  arrive, so last month's numbers can still change. Re-merging 8 weeks picks up revisions without
+  creating duplicates (the grain uniqueness test guards this).
+- **Partitioned by month, clustered by state and age group.** (Measured below: as configured, the
+  MERGE still reads the whole target table, because it has no partition filter on the destination.)
+- `dbt build --full-refresh` rebuilds the table from scratch when the logic changes.
+
+| Run | Rows processed | Bytes processed | Bytes billed |
+|---|---|---|---|
+| Full refresh | 131,801 (created) | 13.9 MB | 14.7 MB |
+| Incremental | 2,555 (merged: 2,555 updated, 0 inserted) | 18.7 MB (14.9 MB temp-table build + 3.7 MB MERGE) | 41.9 MB (2 × 21.0 MB) |
+
+Row count is 131,801 after both runs, and total deaths match exactly. All 58 tests pass.
+
+**What the numbers show (Dec 6, 2026):** at this data size the incremental run costs *more* than the
+full refresh. It touches 98% fewer rows, but:
+- dbt runs it as two queries: build a temp table of the 8-week window, then MERGE it in. dbt's log
+  reports only the MERGE (3.5 MiB), which hides the temp-table query.
+- The temp-table query scans the whole raw source (14.9 MB), because `CDC.weekly_deaths_plain` isn't
+  partitioned, so the date filter can't prune it.
+- The MERGE reads 3.7 MB of the 4.6 MB `fct_deaths` table, because it doesn't filter the destination's
+  partitions.
+- BigQuery bills at least 10 MB per table referenced, so each small query is billed about 21 MB.
+
+The pattern is right for growing data: CDC revisions are handled and the grain is protected. Saving
+money with it would take partitioning the raw table by `week_ending_date` and adding
+`incremental_predicates` so the MERGE prunes the destination. At about 14 MB a day either way, the
+cost is well inside BigQuery's free monthly 1 TB of queries.
+
 ## Query optimization (BigQuery)
 
 Most queries against this data filter by year, then by state and age group, so I tested table design against that pattern. I ran the same queries on an unoptimized table, a table partitioned by year (`RANGE_BUCKET`), and a table partitioned by year and clustered by `state_code, age_group`, and compared **bytes processed** in BigQuery's job details.
