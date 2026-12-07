@@ -1,0 +1,18 @@
+[project]
+name = "senior-mortality-project"
+version = "0.1.0"
+description = "CDC excess deaths analysis: Python pull + trend model, dbt on BigQuery, text-to-SQL eval"
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["cdc_dbt/target", "cdc_dbt/dbt_packages", "cdc_dbt/logs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Import the scripts as modules: cdc_mortality_pull (repo root) and run_eval (text_to_sql/).
+pythonpath = [".", "text_to_sql"]

@@ -7,10 +7,10 @@ CDC years run 52 or 53 weeks (2020 has 53), so the trend is fit on deaths scaled
 Same method as the dbt fct_ marts.
 """
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
-import matplotlib.pyplot as plt
 
 df = pd.read_csv("us_deaths_by_age_year.csv")          # Year, AgeGroup, Deaths
 weeks = (pd.read_csv("cdc_dbt/seeds/cdc_weeks_per_year.csv")   # written by cdc_mortality_pull.py
@@ -34,7 +34,8 @@ for age in AGE_ORDER:
     years = g["Year"].to_numpy()
     expected = model.predict(sm.add_constant(years)) * g["Weeks"].to_numpy() / 52
 
-    for yr, wk, actual, exp in zip(years, g["Weeks"].to_numpy(), g["Deaths"].to_numpy(), expected):
+    for yr, wk, actual, exp in zip(years, g["Weeks"].to_numpy(), g["Deaths"].to_numpy(), expected,
+                                   strict=True):
         rows.append({"Year": yr, "AgeGroup": age, "Weeks": wk, "Deaths": actual,
                      "Expected": round(exp), "Slope_per_year": round(model.params[1]),
                      "R2_2015_2019": round(model.rsquared, 3)})
@@ -54,14 +55,14 @@ print(out.drop_duplicates("AgeGroup").set_index("AgeGroup")["R2_2015_2019"].to_s
 
 # --- matplotlib: one small panel per age group, actual vs expected
 fig, axes = plt.subplots(2, 3, figsize=(13, 7), sharex=True)
-for ax, age in zip(axes.flat, AGE_ORDER):
+for ax, age in zip(axes.flat, AGE_ORDER, strict=False):
     g = out[out["AgeGroup"] == age]
     ax.plot(g["Year"], g["Deaths"] / 1000, marker="o", color="#1f4e79", label="Actual")
     ax.plot(g["Year"], g["Expected"] / 1000, linestyle="--", color="#999999",
             label="Expected (2015-19 trend)")
     ax.fill_between(g["Year"], g["Expected"] / 1000, g["Deaths"] / 1000,
-                    where=(g["Deaths"] > g["Expected"]) & (g["Year"] >= 2020), color="#c0504d", alpha=0.25,
-                    label="Excess")
+                    where=(g["Deaths"] > g["Expected"]) & (g["Year"] >= 2020),
+                    color="#c0504d", alpha=0.25, label="Excess")
     ax.axvline(2019.5, color="#cccccc", linewidth=1)
     peak = g.loc[g["PctAboveExpected"].idxmax()]
     ax.set_title(f"{age}  (peak +{peak['PctAboveExpected']}% in {int(peak['Year'])})", fontsize=10)

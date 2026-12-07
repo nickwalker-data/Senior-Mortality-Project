@@ -6,7 +6,7 @@
 # Python clutter
 __pycache__/
 *.pyc
-.venv/
+.venv*/
 venv/
 
 # Windows / Office clutter

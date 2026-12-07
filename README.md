@@ -1,6 +1,7 @@
 # Senior Mortality Shift: CDC Excess Deaths Analysis
 
 [![dbt daily build](https://github.com/nickwalker-data/Senior-Mortality-Project/actions/workflows/dbt-daily.yml/badge.svg)](https://github.com/nickwalker-data/Senior-Mortality-Project/actions/workflows/dbt-daily.yml)
+[![Python CI](https://github.com/nickwalker-data/Senior-Mortality-Project/actions/workflows/python-ci.yml/badge.svg)](https://github.com/nickwalker-data/Senior-Mortality-Project/actions/workflows/python-ci.yml)
 
 Did COVID-19 change *who* was dying in the US? This project pulls CDC weekly
 mortality data for 2015–2022, builds a pre-COVID trend baseline for each age
@@ -68,6 +69,28 @@ python cdc_trend_analysis.py
 ```
 
 For the dbt layer: `pip install dbt-bigquery`, set up a BigQuery service-account profile in `~/.dbt/profiles.yml` (kept outside this repo), then from `cdc_dbt/` run `dbt build`.
+
+## Tests and CI
+
+The Python code has 25 offline unit tests that finish in about a second. They make no network,
+BigQuery or Claude calls and need no credentials.
+
+| File | What it covers |
+|---|---|
+| `tests/test_scorer.py` | The text-to-SQL scorer: gold-shaped results pass, ±0.4% passes and 2% or double counts fail, exact year and date matching, state names = codes, trick questions, response parsing, and no gold answers or traps leaking into prompts |
+| `tests/test_guardrails.py` | The single-SELECT guardrail: stacked statements are rejected before BigQuery is called (semicolons in strings and identifiers don't count), and a fake client checks that non-SELECT and over-cap queries are refused after the dry run |
+| `tests/test_pull.py` | The cleaning in `cdc_mortality_pull.py`, on tiny hand-made frames: NYC (`YC`) merged into NY, text converted to integers, 53 weeks for MMWR 2020 and 52 otherwise, partial years rejected |
+
+```
+pip install -r requirements.txt -r text_to_sql/requirements.txt pytest ruff
+ruff check .
+pytest -q
+```
+
+`python text_to_sql/run_eval.py --self-test` runs the scorer and guardrail tests without pytest.
+Ruff (rules E, F, I, B; line length 100) is configured in `pyproject.toml`.
+`.github/workflows/python-ci.yml` runs ruff and pytest on Python 3.11 for every push or pull request
+that changes Python code, tests, `pyproject.toml` or a requirements file. It uses no secrets.
 
 ## Star schema (weekly grain)
 
@@ -166,7 +189,7 @@ What it showed:
 
 ```
 pip install -r text_to_sql/requirements.txt
-python text_to_sql/run_eval.py --self-test                      # offline scorer checks, no API calls
+python text_to_sql/run_eval.py --self-test                      # offline scorer + guardrail tests, no API calls
 python text_to_sql/run_eval.py --model claude-sonnet-5-5        # default model
 python text_to_sql/run_eval.py --model claude-haiku-4-5 --with-notes
 python text_to_sql/run_eval.py --rescore text_to_sql/results/<run>.csv   # re-run saved SQL, no Claude calls

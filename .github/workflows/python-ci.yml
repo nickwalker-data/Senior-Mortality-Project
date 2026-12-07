@@ -1,0 +1,50 @@
+name: Python CI
+
+# Offline lint + unit tests. No secrets, no network calls to CDC, BigQuery or Claude.
+on:
+  push:
+    paths:
+      - "**.py"
+      - "tests/**"
+      - "pyproject.toml"
+      - "**requirements*.txt"
+      - ".github/workflows/python-ci.yml"
+  pull_request:
+    paths:
+      - "**.py"
+      - "tests/**"
+      - "pyproject.toml"
+      - "**requirements*.txt"
+      - ".github/workflows/python-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            text_to_sql/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r text_to_sql/requirements.txt "pytest>=9,<10" "ruff==0.17.6"
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Unit tests (pytest)
+        run: pytest -q

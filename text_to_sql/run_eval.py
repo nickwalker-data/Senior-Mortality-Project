@@ -23,7 +23,6 @@ import decimal
 import itertools
 import json
 import os
-import random
 import re
 import sys
 import time
@@ -260,7 +259,8 @@ def score(question: dict, parsed: dict, rows: list[tuple] | None) -> tuple[bool,
     if rows_match(rows, gold_rows(gold)):
         return True, "matches gold"
     for alt in ALTERNATE_ANSWERS.get(question["id"], []):
-        if re.search(alt["sql_must_match"], parsed["sql"]) and rows_match(rows, gold_rows(alt["answer"])):
+        sql_ok = re.search(alt["sql_must_match"], parsed["sql"])
+        if sql_ok and rows_match(rows, gold_rows(alt["answer"])):
             return True, "matches accepted alternate answer"
     return False, "result does not match gold"
 
@@ -383,7 +383,8 @@ def run_eval(args) -> int:
     from google.cloud import bigquery
 
     load_env()
-    missing = [v for v in ("ANTHROPIC_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS") if not os.getenv(v)]
+    required = ("ANTHROPIC_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS")
+    missing = [v for v in required if not os.getenv(v)]
     if missing:
         print(f"Missing in .env: {', '.join(missing)}")
         return 2
@@ -472,7 +473,8 @@ def rescore(args) -> int:
             if rtype == "sql":
                 parsed = parse_response(text)
             elif rtype == "cannot_answer":
-                parsed = {"type": "cannot_answer", "sql": "", "reason": text, "not_available": False}
+                parsed = {"type": "cannot_answer", "sql": "", "reason": text,
+                          "not_available": False}
             else:
                 parsed = {"type": "error", "sql": "", "reason": "", "not_available": False}
             bq_out, correct, reason = execute_and_score(bq, q, parsed)
@@ -489,7 +491,8 @@ def rescore(args) -> int:
             writer.writerow(row)
             results.append(row)
             changed = "" if row["correct"] == old["correct"] else f"  (was {old['correct']})"
-            print(f"  {q['id']:>4} [{q['difficulty']:<6}] {'PASS' if correct else 'FAIL'}  {reason}{changed}")
+            verdict = "PASS" if correct else "FAIL"
+            print(f"  {q['id']:>4} [{q['difficulty']:<6}] {verdict}  {reason}{changed}")
     print_summary(results, out_path)
     return 0
 
@@ -522,184 +525,49 @@ def print_summary(results: list[dict], out_path: Path) -> None:
 # --------------------------------------------------------------------------- self-test
 
 def self_test(eval_path: str) -> int:
-    """Offline checks of parsing, scoring, prompts and cost. No network calls."""
+    """Offline checks of parsing, scoring, prompts, cost and the SQL guardrail.
+
+    Runs the same test functions as pytest (tests/test_scorer.py and
+    tests/test_guardrails.py), so the two can't drift apart. No network calls.
+    """
+    import traceback
+
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from tests import test_guardrails, test_scorer
+
+    test_scorer.EVAL_SET_PATH = Path(eval_path).resolve()
+    test_scorer.eval_set.cache_clear()
+
+    tests = [(mod.__name__.rsplit(".", 1)[-1], name, fn)
+             for mod in (test_scorer, test_guardrails)
+             for name, fn in vars(mod).items() if name.startswith("test_") and callable(fn)]
     failures = []
-
-    def check(cond, label):
-        if not cond:
-            failures.append(label)
-
-    rng = random.Random(0)
-    eval_set = json.loads(Path(eval_path).read_text(encoding="utf-8"))
-    qs = eval_set["questions"]
-    by_id = {q["id"]: q for q in qs}
-
-    # 1. Eval set structure
-    check(len(qs) == 20, f"expected 20 questions, got {len(qs)}")
-    for q in qs:
-        for key in ("id", "difficulty", "question", "gold_answer"):
-            check(key in q, f"{q.get('id')}: missing {key}")
-        check(q["difficulty"] in {"easy", "medium", "hard", "trick"}, f"{q['id']}: bad difficulty")
-        check((q["gold_answer"] is None) == (q["difficulty"] == "trick"),
-              f"{q['id']}: null gold_answer should mean difficulty=trick")
-
-    # Simulate what BigQuery would return for a gold answer: INT64 years, DATE objects,
-    # shuffled rows, an extra column, and columns in a different order.
-    def to_bq(v):
-        if isinstance(v, str) and re.fullmatch(r"\d{4}", v):
-            return int(v)
-        if isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
-            return dt.date.fromisoformat(v)
-        return v
-
-    def simulate(gold):
-        raw = (
-            [[k, *(v if isinstance(v, list) else [v])] for k, v in gold.items()] if isinstance(gold, dict)
-            else [list(r) for r in gold] if isinstance(gold, list) and gold and isinstance(gold[0], list)
-            else [list(gold)] if isinstance(gold, list) else [[gold]]
-        )
-        rows = [[to_bq(v) for v in r] for r in raw]
-        rng.shuffle(rows)
-        return [tuple(["extra"] + list(reversed(r))) for r in rows]
-
-    def perturb(rows, factor):
-        """Scale the first non-exact numeric cell of the first row."""
-        rows = [list(r) for r in rows]
-        for r in rows:
-            for i, v in enumerate(r):
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and not (
-                        isinstance(v, int) and 1900 <= v <= 2100):
-                    r[i] = v * factor
-                    return [tuple(x) for x in rows], True
-        return [tuple(x) for x in rows], False
-
-    sql_parsed = {"type": "sql", "sql": "SELECT 1", "reason": "", "not_available": False}
-    for q in qs:
-        g = q["gold_answer"]
-        if g is None:
-            continue
-        rows = simulate(g)
-        check(score(q, sql_parsed, rows)[0], f"{q['id']}: gold-shaped result not scored correct")
-        near, ok = perturb(rows, 1.004)
-        if ok:
-            check(score(q, sql_parsed, near)[0], f"{q['id']}: +0.4% should still pass")
-        off, ok = perturb(rows, 1.02)
-        if ok:
-            check(not score(q, sql_parsed, off)[0], f"{q['id']}: +2% should fail")
-        dbl, ok = perturb(rows, 2)
-        if ok:
-            check(not score(q, sql_parsed, dbl)[0], f"{q['id']}: double-count should fail")
-        if len(rows) > 1:
-            check(not score(q, sql_parsed, rows[1:])[0], f"{q['id']}: missing row should fail")
-        check(not score(q, sql_parsed, rows + [tuple(["x"] * len(rows[0]))])[0],
-              f"{q['id']}: extra row should fail")
-        check(not score(q, sql_parsed, None)[0], f"{q['id']}: SQL error should fail")
-        check(not score(q, {**sql_parsed, "type": "cannot_answer"}, None)[0],
-              f"{q['id']}: CANNOT_ANSWER on answerable question should fail")
-
-    # Year keys must match exactly (2016 vs 2015 with near-identical values must fail).
-    q3 = by_id["q3"]
-    shifted = [(y + 1, d) for y, d in [(int(k), v) for k, v in q3["gold_answer"].items()]]
-    check(not score(q3, sql_parsed, shifted)[0], "q3: years shifted by one should fail")
-    q15 = by_id["q15"]
-    check(not score(q15, sql_parsed, [(2020, 68265)])[0], "q15: wrong year should fail")
-    # Unrounded percentages that round to gold pass; ones that don't, fail.
-    q6 = by_id["q6"]
-    check(score(q6, sql_parsed, [(20.638,)])[0], "q6: unrounded 20.638 should pass")
-    check(score(q6, sql_parsed, [(0.206,)])[0] is False, "q6: fraction 0.206 should fail")
-    # q9: DATE and midnight TIMESTAMP both match the gold date string
-    q9 = by_id["q9"]
-    check(score(q9, sql_parsed, [(dt.datetime(2021, 1, 2), 87031)])[0], "q9: datetime should pass")
-    check(not score(q9, sql_parsed, [(dt.date(2020, 12, 26), 87031)])[0], "q9: wrong week should fail")
-    # q10 alternate answer
-    q10 = by_id["q10"]
-    pr_sql = {**sql_parsed, "sql": "SELECT COUNT(DISTINCT state_code) FROM t WHERE state_code NOT IN ('US','YC','PR')"}
-    check(score(q10, pr_sql, [(51,)])[0], "q10: 51 excluding PR should pass")
-    check(not score(q10, sql_parsed, [(51,)])[0], "q10: 51 without excluding PR should fail")
-    check(not score(q10, sql_parsed, [(53,)])[0], "q10: 53 should fail")
-    pr_name_sql = {**sql_parsed, "sql": "... WHERE jurisdiction NOT IN ('United States', 'Puerto Rico')"}
-    check(score(q10, pr_name_sql, [(51,)])[0], "q10: 51 excluding 'Puerto Rico' should pass")
-
-    # State names are equivalent to state codes
-    q14 = by_id["q14"]
-    names = [("California", 314533), ("Texas", 244669), ("Florida", 241785),
-             ("New York", 171969), ("Pennsylvania", 147204)]
-    check(score(q14, sql_parsed, names)[0], "q14: full state names should pass")
-    check(not score(q14, sql_parsed, [("Ohio", 314533)] + names[1:])[0], "q14: wrong state should fail")
-    q7 = by_id["q7"]
-    check(score(q7, sql_parsed, [("Alaska", 2.0, 1.0, 48.93)])[0], "q7: 'Alaska' + extra cols should pass")
-    check(result_preview([(1, "a")] * 7).endswith("(7 rows)"), "result_preview truncation")
-
-    # Trick questions
-    for tid in ("q11", "q18"):
-        tq = by_id[tid]
-        cannot = {"type": "cannot_answer", "sql": "", "reason": "no data", "not_available": False}
-        flagged = {**sql_parsed, "not_available": True}
-        check(score(tq, cannot, None)[0], f"{tid}: CANNOT_ANSWER should pass")
-        check(score(tq, flagged, [(None,)])[0], f"{tid}: NULL + NOT_AVAILABLE should pass")
-        check(score(tq, flagged, [])[0], f"{tid}: empty + NOT_AVAILABLE should pass")
-        check(not score(tq, sql_parsed, [(None,)])[0], f"{tid}: NULL without flag should fail")
-        check(not score(tq, flagged, [("CA", 1234.5)])[0], f"{tid}: a real number should fail")
-        check(not score(tq, flagged, None)[0], f"{tid}: SQL error should fail")
-
-    # Parsing
-    p = parse_response("```sql\nSELECT 1\n```")
-    check(p["type"] == "sql" and p["sql"] == "SELECT 1", "fenced SQL not stripped")
-    p = parse_response("  cannot_answer: no population column")
-    check(p["type"] == "cannot_answer" and p["reason"] == "no population column", "CANNOT_ANSWER parse")
-    p = parse_response("SELECT SUM(deaths) FROM t WHERE year = 2014\n-- NOT_AVAILABLE: starts 2015")
-    check(p["type"] == "sql" and p["not_available"], "NOT_AVAILABLE marker parse")
-    check(not parse_response("SELECT 1")["not_available"], "false NOT_AVAILABLE")
-    p = parse_response("```sql\nSELECT 1\n```\n\n-- NOT_AVAILABLE: maybe missing")
-    check(p["type"] == "sql" and p["sql"] == "SELECT 1" and p["not_available"],
-          "fence followed by trailing marker")
-    p = parse_response("Here is the query:\n```\nSELECT 2\n```\nThis sums deaths.")
-    check(p["sql"] == "SELECT 2", "fence with prose around it")
-    check(parse_response("SELECT `a.b.c`.x FROM `a.b.c`")["sql"] == "SELECT `a.b.c`.x FROM `a.b.c`",
-          "single backticks must not be treated as a fence")
-    check(is_single_statement("SELECT ';' AS x;"), "semicolon in string treated as 2 statements")
-    check(not is_single_statement("SELECT 1; DROP TABLE t"), "multi-statement not detected")
-
-    # Prompts: notes only with --with-notes; never gold SQL, answers or per-question traps
-    schema = [("year", "INTEGER"), ("deaths", "INTEGER")]
-    for q in qs:
-        plain = build_user_prompt(eval_set["table"], schema, q["question"], None)
-        noted = build_user_prompt(eval_set["table"], schema, q["question"], eval_set["notes"])
-        check(not any(n in plain for n in eval_set["notes"]), f"{q['id']}: notes leaked without flag")
-        check(all(n in noted for n in eval_set["notes"]), f"{q['id']}: notes missing with flag")
-        for prompt in (plain, noted, SYSTEM_PROMPT):
-            if q.get("gold_sql"):
-                check(q["gold_sql"] not in prompt, f"{q['id']}: gold SQL leaked")
-            g = q["gold_answer"]
-            # Small integers (52, 53) appear legitimately in the notes' wording
-            # ("52 or 53 weeks"), so only check them against the no-notes prompts.
-            small_int = isinstance(g, int) and abs(g) < 1000
-            if g is not None and not (small_int and prompt is noted):
-                check(json.dumps(g) not in prompt, f"{q['id']}: gold answer leaked")
-        # Without --with-notes, trap labels may not appear. (Some global notes
-        # legitimately share wording with trap labels.)
-        for prompt in (plain, SYSTEM_PROMPT):
-            for t in q.get("traps", []):
-                check(t not in prompt, f"{q['id']}: trap '{t}' leaked")
-
-    # Cost
-    check(abs(estimate_cost("claude-opus-5-5", 1_000_000, 1_000_000) - 24.0) < 1e-9, "opus cost")
-    check(estimate_cost("unknown-model", 10, 10) is None, "unknown model should be unpriced")
+    for mod_name, name, fn in tests:
+        try:
+            fn()
+        except Exception as e:  # AssertionError, or a bug in the code under test
+            detail = str(e) or traceback.format_exc(limit=-1).strip().splitlines()[-1]
+            failures.append(f"{mod_name}::{name}: {type(e).__name__}: {detail[:500]}")
 
     if failures:
-        print(f"SELF-TEST FAILED ({len(failures)}):")
+        print(f"SELF-TEST FAILED ({len(failures)} of {len(tests)} tests):")
         for f_ in failures:
             print("  -", f_)
         return 1
-    print(f"Self-test passed: all checks OK across {len(qs)} questions. No API calls were made.")
+    n_q = len(test_scorer.questions())
+    print(f"Self-test passed: {len(tests)} tests OK across {n_q} questions. "
+          "No API calls were made.")
     return 0
 
 
 # --------------------------------------------------------------------------- main
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default=DEFAULT_MODEL, help=f"Claude model ID (default {DEFAULT_MODEL})")
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", default=DEFAULT_MODEL,
+                    help=f"Claude model ID (default {DEFAULT_MODEL})")
     ap.add_argument("--with-notes", action="store_true", help="also give the model the data notes")
     ap.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"],
                     help="output_config.effort (omit to use the model default)")
@@ -707,9 +575,11 @@ def main() -> int:
     ap.add_argument("--limit", type=int, help="only run the first N questions")
     ap.add_argument("--ids", help="comma-separated question ids, e.g. q1,q11")
     ap.add_argument("--eval-set", default=str(EVAL_SET_PATH))
-    ap.add_argument("--self-test", action="store_true", help="offline scorer/prompt checks, no API calls")
+    ap.add_argument("--self-test", action="store_true",
+                    help="offline scorer/prompt/guardrail checks, no API calls")
     ap.add_argument("--rescore", metavar="CSV",
-                    help="re-run and re-score the SQL saved in a results CSV (BigQuery only, no Claude calls)")
+                    help="re-run and re-score the SQL saved in a results CSV "
+                         "(BigQuery only, no Claude calls)")
     args = ap.parse_args()
     if args.self_test:
         return self_test(args.eval_set)
