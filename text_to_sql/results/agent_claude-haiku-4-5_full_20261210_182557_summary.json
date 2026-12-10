@@ -1,0 +1,111 @@
+{
+  "run_id": "agent_claude-haiku-4-5_full_20261210_182557",
+  "mode": "full",
+  "models": {
+    "planner": "claude-haiku-4-5",
+    "writer": "claude-haiku-4-5",
+    "judge": "claude-haiku-4-5"
+  },
+  "max_retries": 2,
+  "claude_calls": 6,
+  "total_cost_all_runs_usd": 0.006803,
+  "runs": [
+    {
+      "run_index": 1,
+      "questions": 2,
+      "correct": 1,
+      "accuracy": 0.5,
+      "accuracy_by_difficulty": {
+        "easy": {
+          "correct": 0,
+          "total": 1,
+          "accuracy": 0.0
+        },
+        "trick": {
+          "correct": 1,
+          "total": 1,
+          "accuracy": 1.0
+        }
+      },
+      "avg_cost_usd": 0.0034015,
+      "total_cost_usd": 0.006803,
+      "avg_latency_s": 7.218500000000001,
+      "p95_latency_s": 7.359,
+      "avg_retries": 0.5,
+      "gave_up": 0,
+      "errors_by_step": {},
+      "judged_wrong": 1,
+      "false_passes": 1,
+      "false_pass_rate": 1.0,
+      "judged_right": 0,
+      "false_fails": 0,
+      "false_fail_rate": null,
+      "not_available_skips": 1,
+      "not_available_skips_wrong": 0,
+      "q11_declined": true
+    }
+  ],
+  "across_runs": {
+    "correct": {
+      "mean": 1.0,
+      "min": 1,
+      "max": 1
+    },
+    "accuracy": {
+      "mean": 0.5,
+      "min": 0.5,
+      "max": 0.5
+    },
+    "avg_cost_usd": {
+      "mean": 0.0034015,
+      "min": 0.0034015,
+      "max": 0.0034015
+    },
+    "total_cost_usd": {
+      "mean": 0.006803,
+      "min": 0.006803,
+      "max": 0.006803
+    },
+    "avg_latency_s": {
+      "mean": 7.218500000000001,
+      "min": 7.218500000000001,
+      "max": 7.218500000000001
+    },
+    "p95_latency_s": {
+      "mean": 7.359,
+      "min": 7.359,
+      "max": 7.359
+    },
+    "avg_retries": {
+      "mean": 0.5,
+      "min": 0.5,
+      "max": 0.5
+    },
+    "false_pass_rate": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "false_fail_rate": {
+      "mean": null,
+      "min": null,
+      "max": null
+    },
+    "accuracy_by_difficulty": {
+      "easy": {
+        "mean": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "trick": {
+        "mean": 1.0,
+        "min": 1.0,
+        "max": 1.0
+      }
+    },
+    "errors_by_step": {},
+    "not_available_skips": 1,
+    "not_available_skips_wrong": 0,
+    "q11_declined_runs": "1/1"
+  }
+}

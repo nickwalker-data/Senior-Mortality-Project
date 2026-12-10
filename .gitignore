@@ -1,6 +1,7 @@
 # Keys and secrets: never upload these
 *.json
 !text_to_sql/eval_set.json
+!text_to_sql/results/agent_*_summary.json
 .env
 
 # Python clutter

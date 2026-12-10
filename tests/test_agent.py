@@ -6,26 +6,34 @@ here touches the network.
 
 from __future__ import annotations
 
+import argparse
+import csv
 import io
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 from run_agent import (
+    RESULT_FIELDS,
     TRACE_FIELDS,
     build_judge_prompt,
     build_planner_prompt,
     build_writer_prompt,
+    estimate_run,
     judge_agrees_with_gold,
     parse_judge,
     parse_plan,
+    print_agent_summary,
+    run_agent,
+    run_batch,
     run_question,
     summarize,
     trace_record,
     verify,
     write_trace_line,
 )
-from run_eval import parse_response
+from run_eval import parse_response, score
 
 TABLE = "proj.ds.deaths"
 SCHEMA = [("year", "INT64"), ("deaths", "INT64")]
@@ -133,6 +141,15 @@ def test_verify_zero_rows_needs_the_not_available_flag() -> None:
     assert verify(parse_response("SELECT 1\n-- NOT_AVAILABLE: no 2030 data"), bq([]))[0] is True
 
 
+def test_verify_all_null_result_needs_the_not_available_flag() -> None:
+    for rows in ([(None,)], [(None, None), (None, None)]):
+        ok, reason = verify(parse_response("SELECT SUM(x) FROM t"), bq(rows))
+        assert not ok and "NULL" in reason
+        flagged = parse_response("SELECT SUM(x) FROM t\n-- NOT_AVAILABLE: no 2030 data")
+        assert verify(flagged, bq(rows))[0] is True
+    assert verify(parse_response("SELECT 1"), bq([(2021, None)]))[0] is True  # partly NULL is fine
+
+
 # --------------------------------------------------------------------------- loop
 
 def test_loop_retries_after_judge_fail_then_passes() -> None:
@@ -186,6 +203,24 @@ def test_loop_writer_cannot_answer_is_final() -> None:
     out = run_question(QUESTION, Fake(reply(PLAN)), Fake(reply("CANNOT_ANSWER: no")), judge, sql, 2)
     assert out["parsed"]["type"] == "cannot_answer" and out["final_step"] == "writer"
     assert judge.calls == sql.calls == []
+
+
+@pytest.mark.parametrize("rows", [[], [(None,)]])
+def test_loop_flagged_empty_result_is_final_and_skips_the_judge(rows: list[tuple]) -> None:
+    writer = Fake(reply("SELECT 1"), reply("```sql\nSELECT 2\n```\n-- NOT_AVAILABLE: no 2014"))
+    judge = Fake(reply(FAIL))
+    out = run_question(QUESTION, Fake(reply(PLAN)), writer, judge, Fake(bq(rows)), 2)
+    assert out["not_available_skip"] and not out["gave_up"] and out["attempts"] == 2
+    assert judge.calls == [] and out["judge_verdict"] == "" and out["final_step"] == "verifier"
+    assert score({"id": "q11", "gold_answer": None}, out["parsed"], rows)[0] is True
+    assert score({"id": "q1", "gold_answer": 5}, out["parsed"], rows)[0] is False
+
+
+def test_loop_flag_on_a_result_with_data_still_goes_to_the_judge() -> None:
+    writer = Fake(reply("SELECT 1\n-- NOT_AVAILABLE: maybe"))
+    judge = Fake(reply(PASS))
+    out = run_question(QUESTION, Fake(reply(PLAN)), writer, judge, Fake(bq([(5,)])), 2)
+    assert len(judge.calls) == 1 and not out["not_available_skip"]
 
 
 def test_loop_planner_call_error_stops_with_the_error() -> None:
@@ -289,6 +324,15 @@ def test_summarize_accuracy_and_judge_rates() -> None:
     assert across["errors_by_step"] == {"writer": 2}
 
 
+def test_summarize_counts_not_available_skips() -> None:
+    out = summarize([row(1, "q11", True, not_available_skip=True),
+                     row(1, "q2", False, not_available_skip=True), row(1, "q3", True),
+                     row(2, "q11", True, not_available_skip=True)])
+    assert [r["not_available_skips"] for r in out["runs"]] == [2, 1]
+    assert out["across_runs"]["not_available_skips"] == 3
+    assert out["across_runs"]["not_available_skips_wrong"] == 1
+
+
 def test_summarize_handles_unpriced_models_and_no_rows() -> None:
     assert summarize([row(1, "q1", True, total_cost_usd="")])["runs"][0]["avg_cost_usd"] is None
     assert summarize([])["runs"] == []
@@ -321,3 +365,51 @@ def test_trace_lines_have_every_field_and_no_secrets(monkeypatch: pytest.MonkeyP
     assert "query failed" in records[2]["reason"]
     assert records[0]["cost_usd"] == pytest.approx((100 * 1 + 10 * 5) / 1e6)
     assert records[2]["cost_usd"] == 0 and records[2]["bq_bytes_processed"] == 1_000
+
+
+# --------------------------------------------------------------------------- CLI plumbing
+
+def test_estimate_run_counts_calls_and_cost() -> None:
+    model = "claude-haiku-4-5"
+    full = estimate_run(20, 3, "full", model, model, 2)
+    assert (full["calls"], full["max_calls"]) == (240, 420)
+    plan = estimate_run(20, 3, "plan", model, model, 2)
+    assert (plan["calls"], plan["max_calls"]) == (120, 120)
+    assert full["cost_usd"] == pytest.approx(2 * plan["cost_usd"])
+    assert estimate_run(1, 1, "full", model, "unpriced-model", 2)["cost_usd"] is None
+
+
+def test_run_batch_writes_trace_results_and_summary(tmp_path: Path) -> None:
+    trick = {"id": "q11", "difficulty": "trick", "question": "Cancer deaths?", "gold_answer": None}
+    easy = {**QUESTION, "gold_answer": 5}
+    models = dict.fromkeys(("planner", "writer", "judge"), "claude-haiku-4-5")
+    callers = {"planner": Fake(reply(PLAN), reply("CANNOT_ANSWER: no cause column")),
+               "writer": Fake(reply("SELECT 1")), "judge": Fake(reply(FAIL), reply(PASS))}
+    summary = run_batch([easy, trick], 1, "full", models, callers, Fake(bq([(5,)])), 2,
+                        tmp_path, "agent_x")
+
+    trace = (tmp_path / "agent_x_trace.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(trace) == 8  # q1: planner + 2 x (writer, verifier, judge); q11: planner
+    with (tmp_path / "agent_x_results.csv").open(encoding="utf-8") as f:
+        first, second = csv.DictReader(f)
+    assert list(first) == RESULT_FIELDS
+    assert (first["correct"], first["attempts"], first["calls"]) == ("yes", "2", "5")
+    assert first["judge_agrees_with_gold"] == "yes"
+    assert (second["correct"], second["final_step"], second["calls"]) == ("yes", "planner", "1")
+    assert second["judge_agrees_with_gold"] == "n/a"
+    # The CSV, the trace and the summary must agree on cost.
+    total = sum(json.loads(line)["cost_usd"] for line in trace)
+    assert float(first["total_cost_usd"]) + float(second["total_cost_usd"]) == pytest.approx(total)
+    assert summary["total_cost_all_runs_usd"] == pytest.approx(total)
+    assert json.loads((tmp_path / "agent_x_summary.json").read_text(encoding="utf-8")) == summary
+    print_agent_summary(summary)
+
+
+def test_run_agent_aborts_without_credentials(monkeypatch: pytest.MonkeyPatch,
+                                              capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr("run_agent.load_env", lambda: None)  # never touch the real .env
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-key-123")
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    assert run_agent(argparse.Namespace()) == 2
+    printed = capsys.readouterr().out
+    assert "GOOGLE_APPLICATION_CREDENTIALS=False" in printed and "fake-key-123" not in printed

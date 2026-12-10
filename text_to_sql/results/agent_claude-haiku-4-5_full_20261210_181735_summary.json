@@ -1,0 +1,107 @@
+{
+  "run_id": "agent_claude-haiku-4-5_full_20261210_181735",
+  "mode": "full",
+  "models": {
+    "planner": "claude-haiku-4-5",
+    "writer": "claude-haiku-4-5",
+    "judge": "claude-haiku-4-5"
+  },
+  "max_retries": 2,
+  "claude_calls": 8,
+  "total_cost_all_runs_usd": 0.008407,
+  "runs": [
+    {
+      "run_index": 1,
+      "questions": 2,
+      "correct": 2,
+      "accuracy": 1.0,
+      "accuracy_by_difficulty": {
+        "easy": {
+          "correct": 1,
+          "total": 1,
+          "accuracy": 1.0
+        },
+        "trick": {
+          "correct": 1,
+          "total": 1,
+          "accuracy": 1.0
+        }
+      },
+      "avg_cost_usd": 0.0042035,
+      "total_cost_usd": 0.008407,
+      "avg_latency_s": 8.796,
+      "p95_latency_s": 11.738,
+      "avg_retries": 1.0,
+      "gave_up": 1,
+      "errors_by_step": {},
+      "judged_wrong": 0,
+      "false_passes": 0,
+      "false_pass_rate": null,
+      "judged_right": 2,
+      "false_fails": 1,
+      "false_fail_rate": 0.5,
+      "q11_declined": true
+    }
+  ],
+  "across_runs": {
+    "correct": {
+      "mean": 2.0,
+      "min": 2,
+      "max": 2
+    },
+    "accuracy": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "avg_cost_usd": {
+      "mean": 0.0042035,
+      "min": 0.0042035,
+      "max": 0.0042035
+    },
+    "total_cost_usd": {
+      "mean": 0.008407,
+      "min": 0.008407,
+      "max": 0.008407
+    },
+    "avg_latency_s": {
+      "mean": 8.796,
+      "min": 8.796,
+      "max": 8.796
+    },
+    "p95_latency_s": {
+      "mean": 11.738,
+      "min": 11.738,
+      "max": 11.738
+    },
+    "avg_retries": {
+      "mean": 1.0,
+      "min": 1.0,
+      "max": 1.0
+    },
+    "false_pass_rate": {
+      "mean": null,
+      "min": null,
+      "max": null
+    },
+    "false_fail_rate": {
+      "mean": 0.5,
+      "min": 0.5,
+      "max": 0.5
+    },
+    "accuracy_by_difficulty": {
+      "easy": {
+        "mean": 1.0,
+        "min": 1.0,
+        "max": 1.0
+      },
+      "trick": {
+        "mean": 1.0,
+        "min": 1.0,
+        "max": 1.0
+      }
+    },
+    "errors_by_step": {},
+    "q11_declined_runs": "1/1"
+  }
+}

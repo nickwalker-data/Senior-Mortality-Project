@@ -1,9 +1,13 @@
 """Text-to-SQL agent, Phase A: plan -> write -> verify -> judge -> retry.
 
-Pure functions and the agent loop only (build order step 1 in
-docs/agent_phase_a_spec.md). Nothing here calls the network: run_question() takes the
-three model calls and the SQL runner as arguments, so tests pass in fakes. The command
-line that connects them to Claude and BigQuery is build order step 2.
+Spec: docs/agent_phase_a_spec.md. run_question() takes the three model calls and the SQL
+runner as arguments, so tests pass in fakes; only run_agent() connects to Claude and
+BigQuery. Each run writes a per-step trace, a results CSV and a summary to results/.
+
+Usage:
+    python text_to_sql/run_agent.py --model claude-haiku-4-5 --mode full --runs 3
+    python text_to_sql/run_agent.py --mode plan --runs 3
+    python text_to_sql/run_agent.py --mode full --ids q1,q11 --runs 1   # smoke test
 
 The gold answers stay out of the loop by construction: run_question() hands the model
 calls the question text, never the eval-set entry. Scoring happens after the loop.
@@ -11,16 +15,35 @@ calls the question text, never the eval-set entry. Scoring happens after the loo
 
 from __future__ import annotations
 
+import argparse
+import csv
 import datetime as dt
 import json
 import math
 import os
 import re
+import sys
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, TextIO
 
-from run_eval import build_user_prompt, estimate_cost, parse_response, result_preview
+from run_eval import (
+    CSV_FIELDS,
+    EVAL_SET_PATH,
+    RESULTS_DIR,
+    SYSTEM_PROMPT,
+    ask_claude,
+    build_user_prompt,
+    estimate_cost,
+    fetch_schema,
+    load_env,
+    parse_response,
+    result_is_empty_or_null,
+    result_preview,
+    run_sql,
+    score,
+)
 
 Schema = list[tuple[str, str]]
 
@@ -137,10 +160,12 @@ def verify(parsed: dict, bq_out: dict) -> tuple[bool, str]:
         return False, bq_out["error"]
     if bq_out["rows"] is None:
         return False, "query returned no result"
-    if not bq_out["rows"]:
+    if result_is_empty_or_null(bq_out["rows"]):
+        # SUM() over no matching rows gives one NULL row, so it gets the same check.
+        found = "only NULL values" if bq_out["rows"] else "zero rows"
         if parsed["not_available"]:
-            return True, "zero rows, flagged NOT_AVAILABLE"
-        return False, "query returned zero rows"
+            return True, f"{found}, flagged NOT_AVAILABLE"
+        return False, f"query returned {found}"
     return True, "ok"
 
 
@@ -164,6 +189,8 @@ def run_question(q: dict, call_planner: Callable[..., dict], call_writer: Callab
         call_writer(question, plan, previous_sql, failure)
         call_judge(question, plan, sql, row_count, preview)
     call_judge=None is plan mode: one attempt, SQL run once, no verifier, judge or retry.
+    An empty or all-NULL result the writer flagged NOT_AVAILABLE is a decline: it is final,
+    and skips the judge, which would only see an implausible blank.
     on_step receives each step's event as soon as the step ends, for the trace log.
     """
     question = q["question"]  # the only part of q the models may see
@@ -183,12 +210,14 @@ def run_question(q: dict, call_planner: Callable[..., dict], call_writer: Callab
             on_step(event)
 
     def finish(parsed: dict, bq_out: dict, attempts: int, plan: str = "", verdict: str = "",
-               judge_reason: str = "", gave_up: bool = False, error: str = "") -> dict:
+               judge_reason: str = "", gave_up: bool = False, error: str = "",
+               not_available_skip: bool = False) -> dict:
         return {
             "parsed": parsed, "bq_out": bq_out, "plan": plan, "attempts": attempts,
             "retries": max(attempts - 1, 0), "final_step": steps[-1]["step"],
             "gave_up": gave_up, "judge_verdict": verdict, "judge_reason": judge_reason,
-            "error": error or bq_out["error"], "steps": steps,
+            "error": error or bq_out["error"], "not_available_skip": not_available_skip,
+            "steps": steps,
         }
 
     started, t0 = _utc_now(), time.perf_counter()
@@ -234,6 +263,8 @@ def run_question(q: dict, call_planner: Callable[..., dict], call_writer: Callab
         passed, reason = verify(parsed, bq_out)
         record("verifier", attempt, started, t0, "ok" if passed else "fail", reason,
                bq_bytes=bq_out["bytes_processed"])
+        if passed and parsed["not_available"] and result_is_empty_or_null(bq_out["rows"]):
+            return finish(parsed, bq_out, attempt, plan, not_available_skip=True)
         if passed:
             started, t0 = _utc_now(), time.perf_counter()
             reply = call_judge(question, plan, parsed["sql"], len(bq_out["rows"]),
@@ -319,6 +350,7 @@ def _summarize_run(run_index: Any, rows: list[dict]) -> dict:
     false_passes = sum(r["judge_verdict"] == "PASS" for r in wrong)
     false_fails = sum(r["judge_verdict"] == "FAIL" for r in right)
     n_correct = sum(is_correct(r) for r in rows)
+    skips = [r for r in rows if r.get("not_available_skip")]
     q11 = [r for r in rows if r["id"] == "q11"]
     return {
         "run_index": run_index, "questions": len(rows), "correct": n_correct,
@@ -332,6 +364,10 @@ def _summarize_run(run_index: Any, rows: list[dict]) -> dict:
         "false_pass_rate": false_passes / len(wrong) if wrong else None,
         "judged_right": len(right), "false_fails": false_fails,
         "false_fail_rate": false_fails / len(right) if right else None,
+        # Flagged empty results accepted without the judge. A wrong one means the writer
+        # used the flag on a question the data can answer.
+        "not_available_skips": len(skips),
+        "not_available_skips_wrong": sum(not is_correct(r) for r in skips),
         # score() marks the trick question correct only if it was declined or flagged.
         "q11_declined": is_correct(q11[0]) if q11 else None,
     }
@@ -347,7 +383,8 @@ def summarize(rows: list[dict]) -> dict:
     False-pass rate: of the gold-wrong answers the judge ruled on, the share it passed.
     False-fail rate: of the gold-right answers it ruled on, the share it failed.
     A rate with nothing to divide by is None, and is left out of the across-run figures.
-    Rows use the results-CSV fields, plus an optional errors_by_step dict ({step: count}).
+    Rows use the results-CSV fields, plus optional errors_by_step ({step: count}) and
+    not_available_skip (bool).
     """
     by_run: dict[Any, list[dict]] = {}
     for r in rows:
@@ -370,5 +407,233 @@ def summarize(rows: list[dict]) -> dict:
                    if d in run["accuracy_by_difficulty"]])
         for d in sorted({r["difficulty"] for r in rows})}
     across["errors_by_step"] = errors
+    for key in ("not_available_skips", "not_available_skips_wrong"):
+        across[key] = sum(run[key] for run in runs)
     across["q11_declined_runs"] = f"{sum(q11)}/{len(q11)}" if q11 else None
     return {"runs": runs, "across_runs": across}
+
+
+# --------------------------------------------------------------------------- live run
+
+RESULT_FIELDS = [*CSV_FIELDS, "run_index", "mode", "attempts", "retries", "final_step", "gave_up",
+                 "judge_verdict", "judge_agrees_with_gold", "total_cost_usd", "total_latency_s",
+                 "calls"]
+
+# For the up-front estimate only. The single-shot baseline averages about 470 tokens in and
+# 125 out per call; planner, retry and judge prompts carry more.
+EST_INPUT_TOKENS = 700
+EST_OUTPUT_TOKENS = 200
+
+
+def estimate_run(n_questions: int, runs: int, mode: str, model: str, judge_model: str,
+                 max_retries: int) -> dict:
+    """Expected calls and cost (full mode: plan, write, judge, plus one spare), and the most
+    calls the settings allow."""
+    per_question = {model: 2} if mode == "plan" else {model: 3}
+    if mode == "full":
+        per_question[judge_model] = per_question.get(judge_model, 0) + 1
+    n = n_questions * runs
+    costs = [estimate_cost(m, EST_INPUT_TOKENS, EST_OUTPUT_TOKENS) for m in per_question]
+    cost = None if None in costs else n * sum(
+        c * k for c, k in zip(costs, per_question.values(), strict=True))
+    worst = 2 if mode == "plan" else 1 + 2 * (max_retries + 1)
+    return {"calls": n * sum(per_question.values()), "max_calls": n * worst, "cost_usd": cost}
+
+
+def make_result_row(q: dict, out: dict, run_index: int, mode: str, models: dict[str, str],
+                    total_latency_s: float) -> dict:
+    """Score a finished question against gold and flatten it to one results-CSV row."""
+    parsed, bq_out = out["parsed"], out["bq_out"]
+    if parsed["type"] == "error":
+        correct, reason = False, "no usable model reply"
+    else:
+        correct, reason = score(q, parsed, bq_out["rows"])
+    calls = [s for s in out["steps"] if s["step"] != "verifier"]
+    costs = [estimate_cost(models[s["step"]], s["input_tokens"], s["output_tokens"])
+             for s in calls]
+    total_cost = "" if None in costs else round(sum(costs), 6)
+    errors: dict[str, int] = {}
+    for s in out["steps"]:
+        if s["outcome"] == "error":
+            errors[s["step"]] = errors.get(s["step"], 0) + 1
+    return {
+        "id": q["id"], "difficulty": q["difficulty"], "question": q["question"],
+        "response_type": parsed["type"], "generated_sql": parsed["sql"] or parsed["reason"],
+        "correct": "yes" if correct else "no", "score_reason": reason,
+        "error": redact(out["error"]), "result_preview": result_preview(bq_out["rows"]),
+        "input_tokens": sum(s["input_tokens"] for s in calls),
+        "output_tokens": sum(s["output_tokens"] for s in calls),
+        "cost_usd": total_cost, "latency_s": round(sum(s["latency_s"] for s in calls), 3),
+        "bq_latency_s": bq_out["bq_latency_s"], "bq_bytes_processed": bq_out["bytes_processed"],
+        "run_index": run_index, "mode": mode, "attempts": out["attempts"],
+        "retries": out["retries"], "final_step": out["final_step"], "gave_up": out["gave_up"],
+        "judge_verdict": out["judge_verdict"],
+        "judge_agrees_with_gold": judge_agrees_with_gold(out["judge_verdict"], correct),
+        "total_cost_usd": total_cost, "total_latency_s": round(total_latency_s, 3),
+        "calls": len(calls),
+        # For summarize(); not CSV columns.
+        "errors_by_step": errors, "not_available_skip": out["not_available_skip"],
+    }
+
+
+def run_batch(questions: list[dict], runs: int, mode: str, models: dict[str, str],
+              callers: dict[str, Callable[..., dict]], run_sql_fn: Callable[[str], dict],
+              max_retries: int, out_dir: Path, run_id: str) -> dict:
+    """Run every question `runs` times, writing the trace, results CSV and summary."""
+    trace_path = out_dir / f"{run_id}_trace.jsonl"
+    rows = []
+    with (trace_path.open("w", encoding="utf-8") as trace,
+          (out_dir / f"{run_id}_results.csv").open("w", newline="", encoding="utf-8") as f):
+        writer = csv.DictWriter(f, fieldnames=RESULT_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for run_index in range(1, runs + 1):
+            print(f"Run {run_index}/{runs}")
+            for q in questions:
+                def on_step(event: dict, run_index: int = run_index, qid: str = q["id"]) -> None:
+                    write_trace_line(trace, trace_record(event, run_id, run_index, qid,
+                                                         models.get(event["step"], "")))
+
+                t0 = time.perf_counter()
+                out = run_question(q, callers["planner"], callers["writer"],
+                                   callers["judge"] if mode == "full" else None,
+                                   run_sql_fn, max_retries, on_step)
+                row = make_result_row(q, out, run_index, mode, models, time.perf_counter() - t0)
+                writer.writerow(row)
+                f.flush()
+                rows.append(row)
+                print(f"  {q['id']:>4} [{q['difficulty']:<6}] "
+                      f"{'PASS' if row['correct'] == 'yes' else 'FAIL'}  {row['score_reason']} | "
+                      f"attempts={row['attempts']} judge={row['judge_verdict'] or 'n/a'}"
+                      + (f"  ({row['error']})" if row["error"] else ""))
+
+    costs = [r["total_cost_usd"] for r in rows if r["total_cost_usd"] != ""]
+    summary = {"run_id": run_id, "mode": mode, "models": models, "max_retries": max_retries,
+               "claude_calls": sum(r["calls"] for r in rows),
+               "total_cost_all_runs_usd": round(sum(costs), 6) if costs else None,
+               **summarize(rows)}
+    (out_dir / f"{run_id}_summary.json").write_text(json.dumps(summary, indent=2) + "\n",
+                                                    encoding="utf-8")
+    return summary
+
+
+def print_agent_summary(summary: dict) -> None:
+    def fmt(value: float | None, spec: str) -> str:
+        return "n/a" if value is None else format(value, spec)
+
+    print()
+    for r in summary["runs"]:
+        print(f"Run {r['run_index']}: {r['correct']}/{r['questions']} = {r['accuracy']:.1%} | "
+              f"cost ${fmt(r['total_cost_usd'], '.4f')} | q11 declined: "
+              + {True: "yes", False: "no", None: "n/a"}[r["q11_declined"]])
+    across = summary["across_runs"]
+    print("Across runs (mean / min / max):")
+    for label, key, spec in (
+            ("accuracy", "accuracy", ".1%"), ("avg cost per question $", "avg_cost_usd", ".5f"),
+            ("total cost per run $", "total_cost_usd", ".4f"),
+            ("avg latency s", "avg_latency_s", ".2f"), ("p95 latency s", "p95_latency_s", ".2f"),
+            ("avg retries", "avg_retries", ".2f"),
+            ("judge false-pass rate", "false_pass_rate", ".1%"),
+            ("judge false-fail rate", "false_fail_rate", ".1%")):
+        print(f"  {label:<24} " + " / ".join(fmt(across[key][k], spec)
+                                             for k in ("mean", "min", "max")))
+    for d, v in across["accuracy_by_difficulty"].items():
+        print(f"  accuracy, {d:<14} "
+              + " / ".join(fmt(v[k], ".1%") for k in ("mean", "min", "max")))
+    print(f"  errors by step           {across['errors_by_step'] or 'none'}")
+    print(f"  NOT_AVAILABLE skips      {across['not_available_skips']} total, "
+          f"{across['not_available_skips_wrong']} scored wrong")
+    print(f"  q11 declined (runs)      {across['q11_declined_runs'] or 'n/a'}")
+    print(f"Claude calls: {summary['claude_calls']} | total cost, all runs: "
+          f"${fmt(summary['total_cost_all_runs_usd'], '.4f')}")
+
+
+def run_agent(args: argparse.Namespace) -> int:
+    load_env()
+    present = {v: bool(os.getenv(v)) for v in SECRET_ENV_VARS}
+    if not all(present.values()):
+        print("Aborting, credentials missing from .env: "
+              + ", ".join(f"{name}={ok}" for name, ok in present.items()))
+        return 2
+
+    eval_set = json.loads(Path(args.eval_set).read_text(encoding="utf-8"))
+    table, notes, questions = eval_set["table"], eval_set["notes"], eval_set["questions"]
+    if args.ids:
+        wanted = set(args.ids.split(","))
+        unknown = wanted - {q["id"] for q in questions}
+        if unknown:
+            print(f"Unknown question ids: {', '.join(sorted(unknown))}")
+            return 2
+        questions = [q for q in questions if q["id"] in wanted]
+    if args.limit:
+        questions = questions[: args.limit]
+
+    judge_model = args.judge_model or args.model
+    models = {"planner": args.model, "writer": args.model}
+    if args.mode == "full":
+        models["judge"] = judge_model
+    est = estimate_run(len(questions), args.runs, args.mode, args.model, judge_model,
+                       args.max_retries)
+    cost = "unknown (no price for a model)" if est["cost_usd"] is None else \
+        f"~${est['cost_usd']:.4f}"
+    print(f"{args.mode} mode | {args.model}"
+          + (f" | judge {judge_model}" if args.mode == "full" else "")
+          + f" | {len(questions)} questions x {args.runs} runs\n"
+          f"Estimate: ~{est['calls']} Claude calls (at most {est['max_calls']}), {cost}",
+          flush=True)
+
+    import anthropic
+    from google.cloud import bigquery
+
+    bq = bigquery.Client(project=table.split(".")[0])
+    claude = anthropic.Anthropic()
+    schema = fetch_schema(bq, table)
+
+    def ask(step: str, prompt: str, system: str) -> dict:
+        return ask_claude(claude, models[step], prompt, None, args.max_tokens, system)
+
+    callers = {
+        "planner": lambda question: ask(
+            "planner", build_planner_prompt(table, schema, question, notes),
+            PLANNER_SYSTEM_PROMPT),
+        "writer": lambda question, plan, previous_sql, failure: ask(
+            "writer", build_writer_prompt(table, schema, question, notes, plan, previous_sql,
+                                          failure), SYSTEM_PROMPT),
+        "judge": lambda *judge_args: ask(
+            "judge", build_judge_prompt(*judge_args), JUDGE_SYSTEM_PROMPT),
+    }
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_model = re.sub(r"[^A-Za-z0-9._-]", "_", args.model)
+    run_id = f"agent_{safe_model}_{args.mode}_{stamp}"
+    RESULTS_DIR.mkdir(exist_ok=True)
+    try:
+        summary = run_batch(questions, args.runs, args.mode, models, callers,
+                            lambda sql: run_sql(bq, sql), args.max_retries, RESULTS_DIR, run_id)
+    except anthropic.APIStatusError as e:  # bad key or model name, raised by ask_claude()
+        print(f"Stopped: API error {e.status_code}. Steps so far are in {run_id}_trace.jsonl")
+        return 1
+    print_agent_summary(summary)
+    print(f"Files: {RESULTS_DIR / run_id}_(trace.jsonl, results.csv, summary.json)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", default="claude-haiku-4-5", help="planner and writer model")
+    ap.add_argument("--judge-model", help="default: same as --model")
+    ap.add_argument("--mode", choices=["plan", "full"], default="full",
+                    help="plan = planner + writer, one attempt; full = the whole loop")
+    ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--max-retries", type=int, default=2)
+    ap.add_argument("--ids", help="comma-separated question ids, e.g. q1,q11")
+    ap.add_argument("--limit", type=int, help="only run the first N questions")
+    ap.add_argument("--max-tokens", type=int, default=4000)
+    ap.add_argument("--eval-set", default=str(EVAL_SET_PATH))
+    args = ap.parse_args()
+    if args.runs < 1 or args.max_retries < 0:
+        ap.error("--runs must be at least 1 and --max-retries at least 0")
+    return run_agent(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

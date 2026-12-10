@@ -316,13 +316,13 @@ def run_sql(bq_client, sql: str) -> dict:
 
 
 def ask_claude(client, model: str, user_prompt: str, effort: str | None,
-               max_tokens: int) -> dict:
+               max_tokens: int, system: str = SYSTEM_PROMPT) -> dict:
     import anthropic
 
     kwargs = {
         "model": model,
         "max_tokens": max_tokens,
-        "system": SYSTEM_PROMPT,
+        "system": system,
         "messages": [{"role": "user", "content": user_prompt}],
     }
     if effort:

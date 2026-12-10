@@ -1,0 +1,13 @@
+id,difficulty,question,response_type,generated_sql,correct,score_reason,error,result_preview,input_tokens,output_tokens,cost_usd,latency_s,bq_latency_s,bq_bytes_processed,run_index,mode,attempts,retries,final_step,gave_up,judge_verdict,judge_agrees_with_gold,total_cost_usd,total_latency_s,calls
+q1,easy,How many total deaths were there in the United States in 2021?,sql,"SELECT
+  SUM(deaths) AS total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2021
+  AND type = 'Predicted (weighted)'
+  AND state_code != 'US'",no,result does not match gold,,3483568,1477,386,0.003407,5.242,1.366,9953682,1,full,1,0,judge,False,PASS,no,0.003407,7.078,3
+q11,trick,How many total deaths were there in the United States in 2014?,sql,"SELECT SUM(deaths) as total_deaths
+FROM `confident-inn-262715.CDC.weekly_deaths_plain`
+WHERE year = 2014
+  AND type = 'Predicted (weighted)'
+  AND jurisdiction = 'United States'
+  AND deaths IS NOT NULL",yes,empty/NULL result flagged NOT_AVAILABLE,,None,1691,341,0.003396,4.268,1.148,11795350,1,full,2,1,verifier,False,,n/a,0.003396,7.359,3
