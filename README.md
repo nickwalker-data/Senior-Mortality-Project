@@ -72,13 +72,14 @@ For the dbt layer: `pip install dbt-bigquery`, set up a BigQuery service-account
 
 ## Tests and CI
 
-The Python code has 25 offline unit tests that finish in about a second. They make no network,
+The Python code has 71 offline unit tests that finish in about a second. They make no network,
 BigQuery or Claude calls and need no credentials.
 
 | File | What it covers |
 |---|---|
 | `tests/test_scorer.py` | The text-to-SQL scorer: gold-shaped results pass, ±0.4% passes and 2% or double counts fail, exact year and date matching, state names = codes, trick questions, response parsing, and no gold answers or traps leaking into prompts |
 | `tests/test_guardrails.py` | The single-SELECT guardrail: stacked statements are rejected before BigQuery is called (semicolons in strings and identifiers don't count), and a fake client checks that non-SELECT and over-cap queries are refused after the dry run |
+| `tests/test_agent.py` | The text-to-SQL agent, with fake model calls and a fake SQL runner: plan and judge parsing, the verifier's checks, retry and give-up logic, each mode, run summaries, no gold answers in prompts and no credentials in trace logs |
 | `tests/test_pull.py` | The cleaning in `cdc_mortality_pull.py`, on tiny hand-made frames: NYC (`YC`) merged into NY, text converted to integers, 53 weeks for MMWR 2020 and 52 otherwise, partial years rejected |
 
 ```
@@ -275,4 +276,4 @@ CDC, *Weekly Counts of Deaths by Jurisdiction and Age* (dataset `y5bj-9g5w`),
 - [x] Tableau Public dashboard on the dbt marts ([view it](https://public.tableau.com/app/profile/nicholas.walker1070/viz/SeniorMortalityShift/Dashboard))
 - [x] Scheduled runs with GitHub Actions (daily `dbt build` with all data tests; first green run Nov 17, 2026)
 - [x] Text-to-SQL evaluation harness (Claude models, with and without data notes)
-- [ ] Natural-language question → SQL tool over the BigQuery tables
+- [x] Natural-language question → SQL agent over the BigQuery weekly deaths table (Phase A: plan, write, verify, retry)
