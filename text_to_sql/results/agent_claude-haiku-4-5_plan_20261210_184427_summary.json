@@ -1,0 +1,218 @@
+{
+  "run_id": "agent_claude-haiku-4-5_plan_20261210_184427",
+  "mode": "plan",
+  "models": {
+    "planner": "claude-haiku-4-5",
+    "writer": "claude-haiku-4-5"
+  },
+  "max_retries": 2,
+  "claude_calls": 114,
+  "total_cost_all_runs_usd": 0.153342,
+  "runs": [
+    {
+      "run_index": 1,
+      "questions": 20,
+      "correct": 16,
+      "accuracy": 0.8,
+      "accuracy_by_difficulty": {
+        "easy": {
+          "correct": 3,
+          "total": 3,
+          "accuracy": 1.0
+        },
+        "medium": {
+          "correct": 9,
+          "total": 10,
+          "accuracy": 0.9
+        },
+        "hard": {
+          "correct": 3,
+          "total": 5,
+          "accuracy": 0.6
+        },
+        "trick": {
+          "correct": 1,
+          "total": 2,
+          "accuracy": 0.5
+        }
+      },
+      "avg_cost_usd": 0.0025787500000000003,
+      "total_cost_usd": 0.05157500000000001,
+      "avg_latency_s": 4.83145,
+      "p95_latency_s": 7.265,
+      "avg_retries": 0.0,
+      "gave_up": 0,
+      "errors_by_step": {},
+      "judged_wrong": 0,
+      "false_passes": 0,
+      "false_pass_rate": null,
+      "judged_right": 0,
+      "false_fails": 0,
+      "false_fail_rate": null,
+      "not_available_skips": 0,
+      "not_available_skips_wrong": 0,
+      "q11_declined": false
+    },
+    {
+      "run_index": 2,
+      "questions": 20,
+      "correct": 15,
+      "accuracy": 0.75,
+      "accuracy_by_difficulty": {
+        "easy": {
+          "correct": 2,
+          "total": 3,
+          "accuracy": 0.6666666666666666
+        },
+        "medium": {
+          "correct": 9,
+          "total": 10,
+          "accuracy": 0.9
+        },
+        "hard": {
+          "correct": 3,
+          "total": 5,
+          "accuracy": 0.6
+        },
+        "trick": {
+          "correct": 1,
+          "total": 2,
+          "accuracy": 0.5
+        }
+      },
+      "avg_cost_usd": 0.0025806500000000003,
+      "total_cost_usd": 0.051613000000000006,
+      "avg_latency_s": 4.664,
+      "p95_latency_s": 7.002,
+      "avg_retries": 0.0,
+      "gave_up": 0,
+      "errors_by_step": {},
+      "judged_wrong": 0,
+      "false_passes": 0,
+      "false_pass_rate": null,
+      "judged_right": 0,
+      "false_fails": 0,
+      "false_fail_rate": null,
+      "not_available_skips": 0,
+      "not_available_skips_wrong": 0,
+      "q11_declined": false
+    },
+    {
+      "run_index": 3,
+      "questions": 20,
+      "correct": 15,
+      "accuracy": 0.75,
+      "accuracy_by_difficulty": {
+        "easy": {
+          "correct": 3,
+          "total": 3,
+          "accuracy": 1.0
+        },
+        "medium": {
+          "correct": 9,
+          "total": 10,
+          "accuracy": 0.9
+        },
+        "hard": {
+          "correct": 2,
+          "total": 5,
+          "accuracy": 0.4
+        },
+        "trick": {
+          "correct": 1,
+          "total": 2,
+          "accuracy": 0.5
+        }
+      },
+      "avg_cost_usd": 0.0025077,
+      "total_cost_usd": 0.050154,
+      "avg_latency_s": 4.536250000000001,
+      "p95_latency_s": 6.548,
+      "avg_retries": 0.0,
+      "gave_up": 0,
+      "errors_by_step": {},
+      "judged_wrong": 0,
+      "false_passes": 0,
+      "false_pass_rate": null,
+      "judged_right": 0,
+      "false_fails": 0,
+      "false_fail_rate": null,
+      "not_available_skips": 0,
+      "not_available_skips_wrong": 0,
+      "q11_declined": false
+    }
+  ],
+  "across_runs": {
+    "correct": {
+      "mean": 15.333333333333334,
+      "min": 15,
+      "max": 16
+    },
+    "accuracy": {
+      "mean": 0.7666666666666666,
+      "min": 0.75,
+      "max": 0.8
+    },
+    "avg_cost_usd": {
+      "mean": 0.0025557,
+      "min": 0.0025077,
+      "max": 0.0025806500000000003
+    },
+    "total_cost_usd": {
+      "mean": 0.051114,
+      "min": 0.050154,
+      "max": 0.051613000000000006
+    },
+    "avg_latency_s": {
+      "mean": 4.677233333333334,
+      "min": 4.536250000000001,
+      "max": 4.83145
+    },
+    "p95_latency_s": {
+      "mean": 6.938333333333333,
+      "min": 6.548,
+      "max": 7.265
+    },
+    "avg_retries": {
+      "mean": 0.0,
+      "min": 0.0,
+      "max": 0.0
+    },
+    "false_pass_rate": {
+      "mean": null,
+      "min": null,
+      "max": null
+    },
+    "false_fail_rate": {
+      "mean": null,
+      "min": null,
+      "max": null
+    },
+    "accuracy_by_difficulty": {
+      "easy": {
+        "mean": 0.8888888888888888,
+        "min": 0.6666666666666666,
+        "max": 1.0
+      },
+      "hard": {
+        "mean": 0.5333333333333333,
+        "min": 0.4,
+        "max": 0.6
+      },
+      "medium": {
+        "mean": 0.9,
+        "min": 0.9,
+        "max": 0.9
+      },
+      "trick": {
+        "mean": 0.5,
+        "min": 0.5,
+        "max": 0.5
+      }
+    },
+    "errors_by_step": {},
+    "not_available_skips": 0,
+    "not_available_skips_wrong": 0,
+    "q11_declined_runs": "0/3"
+  }
+}
