@@ -246,10 +246,34 @@ def test_loop_judge_call_error_is_never_a_pass() -> None:
 
 def test_loop_plan_mode_runs_sql_once_without_verifier_or_judge() -> None:
     writer, sql = Fake(reply("SELECT 1")), Fake(bq([]))
-    out = run_question(QUESTION, Fake(reply(PLAN)), writer, None, sql, 2)
+    out = run_question(QUESTION, Fake(reply(PLAN)), writer, None, sql, 2, use_verifier=False)
     assert len(writer.calls) == len(sql.calls) == 1
     assert [s["step"] for s in out["steps"]] == ["planner", "writer"]
     assert not out["gave_up"] and out["judge_verdict"] == ""
+
+
+def test_loop_verify_mode_retries_until_the_verifier_passes() -> None:
+    writer = Fake(reply("SELECT 1"), reply("SELECT 2"))
+    sql = Fake(bq(error="bad column"), bq([(5,)]))
+    out = run_question(QUESTION, Fake(reply(PLAN)), writer, None, sql, 2)
+    assert writer.calls[1][2:] == ("SELECT 1", "bad column")
+    assert (out["attempts"], out["gave_up"], out["final_step"]) == (2, False, "verifier")
+    assert out["bq_out"]["rows"] == [(5,)] and out["judge_verdict"] == ""
+
+    writer = Fake(reply("SELECT 1"))
+    out = run_question(QUESTION, Fake(reply(PLAN)), writer, None, Fake(bq([])), 2)
+    assert out["gave_up"] and len(writer.calls) == 3
+
+
+def test_run_batch_uses_the_judge_only_in_full_mode(tmp_path: Path) -> None:
+    models = dict.fromkeys(("planner", "writer", "judge"), "claude-haiku-4-5")
+    for mode, steps in (("plan", 2), ("verify", 3), ("full", 4)):
+        judge = Fake(reply(PASS))
+        callers = {"planner": Fake(reply(PLAN)), "writer": Fake(reply("SELECT 1")), "judge": judge}
+        run_batch([{**QUESTION, "gold_answer": 5}], 1, mode, models, callers, Fake(bq([(5,)])),
+                  2, tmp_path, mode)
+        trace = (tmp_path / f"{mode}_trace.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(trace) == steps and len(judge.calls) == (mode == "full")
 
 
 def test_no_prompt_ever_contains_the_gold_sql_or_answer() -> None:
@@ -375,6 +399,8 @@ def test_estimate_run_counts_calls_and_cost() -> None:
     assert (full["calls"], full["max_calls"]) == (240, 420)
     plan = estimate_run(20, 3, "plan", model, model, 2)
     assert (plan["calls"], plan["max_calls"]) == (120, 120)
+    verify_only = estimate_run(20, 3, "verify", model, model, 2)
+    assert (verify_only["calls"], verify_only["max_calls"]) == (180, 240)
     assert full["cost_usd"] == pytest.approx(2 * plan["cost_usd"])
     assert estimate_run(1, 1, "full", model, "unpriced-model", 2)["cost_usd"] is None
 

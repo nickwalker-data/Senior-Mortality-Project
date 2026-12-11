@@ -7,6 +7,7 @@ BigQuery. Each run writes a per-step trace, a results CSV and a summary to resul
 Usage:
     python text_to_sql/run_agent.py --model claude-haiku-4-5 --mode full --runs 3
     python text_to_sql/run_agent.py --mode plan --runs 3
+    python text_to_sql/run_agent.py --mode verify --runs 3              # no judge
     python text_to_sql/run_agent.py --mode full --ids q1,q11 --runs 1   # smoke test
 
 The gold answers stay out of the loop by construction: run_question() hands the model
@@ -181,14 +182,16 @@ def _error_parsed() -> dict:
 
 def run_question(q: dict, call_planner: Callable[..., dict], call_writer: Callable[..., dict],
                  call_judge: Callable[..., dict] | None, run_sql_fn: Callable[[str], dict],
-                 max_retries: int, on_step: Callable[[dict], None] | None = None) -> dict:
+                 max_retries: int, on_step: Callable[[dict], None] | None = None,
+                 use_verifier: bool = True) -> dict:
     """Answer one question. Returns the chosen attempt plus loop statistics.
 
     Model calls return ask_claude()-shaped dicts (text, input_tokens, output_tokens, error):
         call_planner(question)
         call_writer(question, plan, previous_sql, failure)
         call_judge(question, plan, sql, row_count, preview)
-    call_judge=None is plan mode: one attempt, SQL run once, no verifier, judge or retry.
+    call_judge=None is verify mode: the first attempt that passes the verifier is final.
+    use_verifier=False is plan mode: one attempt, SQL run once, no verifier, judge or retry.
     An empty or all-NULL result the writer flagged NOT_AVAILABLE is a decline: it is final,
     and skips the judge, which would only see an implausible blank.
     on_step receives each step's event as soon as the step ends, for the trace log.
@@ -238,7 +241,7 @@ def run_question(q: dict, call_planner: Callable[..., dict], call_writer: Callab
     failure: str | None = None
     last: dict = {}      # the most recent attempt
     verified: dict = {}  # the most recent attempt that passed the verifier
-    max_attempts = 1 if call_judge is None else max_retries + 1
+    max_attempts = max_retries + 1 if use_verifier else 1
 
     for attempt in range(1, max_attempts + 1):
         started, t0 = _utc_now(), time.perf_counter()
@@ -257,7 +260,7 @@ def run_question(q: dict, call_planner: Callable[..., dict], call_writer: Callab
         started, t0 = _utc_now(), time.perf_counter()
         bq_out = run_sql_fn(parsed["sql"]) if parsed["sql"] else _no_result()
         last = {"parsed": parsed, "bq_out": bq_out}
-        if call_judge is None:
+        if not use_verifier:
             return finish(parsed, bq_out, attempt, plan)
 
         passed, reason = verify(parsed, bq_out)
@@ -265,6 +268,8 @@ def run_question(q: dict, call_planner: Callable[..., dict], call_writer: Callab
                bq_bytes=bq_out["bytes_processed"])
         if passed and parsed["not_available"] and result_is_empty_or_null(bq_out["rows"]):
             return finish(parsed, bq_out, attempt, plan, not_available_skip=True)
+        if passed and call_judge is None:
+            return finish(parsed, bq_out, attempt, plan)
         if passed:
             started, t0 = _utc_now(), time.perf_counter()
             reply = call_judge(question, plan, parsed["sql"], len(bq_out["rows"]),
@@ -280,7 +285,7 @@ def run_question(q: dict, call_planner: Callable[..., dict], call_writer: Callab
         previous_sql, failure = parsed["sql"], reason
 
     return finish(**(verified or last), attempts=max_attempts, plan=plan,
-                  gave_up=call_judge is not None)
+                  gave_up=use_verifier)
 
 
 # --------------------------------------------------------------------------- monitoring
@@ -427,8 +432,8 @@ EST_OUTPUT_TOKENS = 200
 
 def estimate_run(n_questions: int, runs: int, mode: str, model: str, judge_model: str,
                  max_retries: int) -> dict:
-    """Expected calls and cost (full mode: plan, write, judge, plus one spare), and the most
-    calls the settings allow."""
+    """Expected calls and cost (plan, write, judge in full mode, plus one spare if the mode
+    can retry), and the most calls the settings allow."""
     per_question = {model: 2} if mode == "plan" else {model: 3}
     if mode == "full":
         per_question[judge_model] = per_question.get(judge_model, 0) + 1
@@ -436,7 +441,8 @@ def estimate_run(n_questions: int, runs: int, mode: str, model: str, judge_model
     costs = [estimate_cost(m, EST_INPUT_TOKENS, EST_OUTPUT_TOKENS) for m in per_question]
     cost = None if None in costs else n * sum(
         c * k for c, k in zip(costs, per_question.values(), strict=True))
-    worst = 2 if mode == "plan" else 1 + 2 * (max_retries + 1)
+    calls_per_attempt = 2 if mode == "full" else 1
+    worst = 1 + calls_per_attempt * (1 if mode == "plan" else max_retries + 1)
     return {"calls": n * sum(per_question.values()), "max_calls": n * worst, "cost_usd": cost}
 
 
@@ -496,7 +502,8 @@ def run_batch(questions: list[dict], runs: int, mode: str, models: dict[str, str
                 t0 = time.perf_counter()
                 out = run_question(q, callers["planner"], callers["writer"],
                                    callers["judge"] if mode == "full" else None,
-                                   run_sql_fn, max_retries, on_step)
+                                   run_sql_fn, max_retries, on_step,
+                                   use_verifier=mode != "plan")
                 row = make_result_row(q, out, run_index, mode, models, time.perf_counter() - t0)
                 writer.writerow(row)
                 f.flush()
@@ -621,8 +628,9 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default="claude-haiku-4-5", help="planner and writer model")
     ap.add_argument("--judge-model", help="default: same as --model")
-    ap.add_argument("--mode", choices=["plan", "full"], default="full",
-                    help="plan = planner + writer, one attempt; full = the whole loop")
+    ap.add_argument("--mode", choices=["plan", "verify", "full"], default="full",
+                    help="plan = planner + writer, one attempt; verify = adds the code "
+                         "verifier and retries, no judge; full = the whole loop")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--max-retries", type=int, default=2)
     ap.add_argument("--ids", help="comma-separated question ids, e.g. q1,q11")
