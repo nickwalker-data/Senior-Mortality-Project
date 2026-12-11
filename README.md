@@ -225,6 +225,37 @@ Scores come from the `*_rescored.csv` files.
 - **The `NOT_AVAILABLE` instruction isn't working.** On q11 every run returned a NULL result without the `-- NOT_AVAILABLE` comment, so trick-question scores reflect the prompt as much as the model.
 - **Strict about supporting values.** If the gold answer includes a supporting number, the model's result must include it. For example, Haiku's q8 named the right age group but left out the percent, and was marked wrong.
 
+## Agent (Phase A)
+
+`text_to_sql/run_agent.py` turns the single-shot prompt into a loop: a planner, a SQL writer, a code verifier (dry run, errors, empty or all-NULL results), an LLM judge, and up to 2 retries with the failure reason. Data notes are always on. The judge never sees the gold answers.
+
+### Agent results (Dec 10, 2026)
+
+Same 20 questions, 3 runs per setup. Accuracy is the mean, with the range in brackets.
+
+| | Accuracy | Cost per 20 questions | Avg latency | q11 declined |
+| --- | --- | --- | --- | --- |
+| Haiku 4.5, single-shot* | 60% | $0.022 | 1.27s | no |
+| Haiku 4.5, planner + writer | 76.7% (75–80%) | $0.051 | 4.68s | 0/3 |
+| **Haiku 4.5, + verifier and retries** | **83.3% (80–85%)** | **$0.059** | **4.91s** | **3/3** |
+| Haiku 4.5, + judge (full loop) | 75.0% (70–80%) | $0.080 | 6.84s | 3/3 |
+| Sonnet 5.5, single-shot* | 95% | $0.121 | 3.66s | no |
+| Sonnet 5.5, full loop | 100% (100–100%) | $0.393 | 13.83s | 3/3 |
+
+\* One run with data notes, from the evaluation above. Agent numbers come from the `agent_*_summary.json` files in `text_to_sql/results/`.
+
+- **The Haiku judge couldn't spot wrong answers.** It passed 9 of the 10 wrong answers it reviewed, and rejected 3 of 39 right ones. Haiku scored best without it.
+- **A code check fixed q11.** The question asks about 2014, which isn't in the data. The verifier rejects all-NULL results unless the writer flags them `NOT_AVAILABLE`, so every run with the verifier declined it.
+- **Small differences are noise.** One question is 5 points per run, and these are the same questions used during development.
+
+**Monitoring:** every step is logged as it happens to a JSONL trace with its outcome, reason, tokens, cost, latency and BigQuery bytes, and each run set gets a results CSV and a summary.
+
+**Next steps:** write held-out questions to check that these results generalize, then fix Haiku's two consistent failures: q15 (guesses age labels that don't exist) and q16 (declines an answerable question).
+
+```
+python text_to_sql/run_agent.py --model claude-haiku-4-5 --mode verify --runs 3   # also: plan, full
+```
+
 ## Data source
 
 CDC, *Weekly Counts of Deaths by Jurisdiction and Age* (dataset `y5bj-9g5w`),
