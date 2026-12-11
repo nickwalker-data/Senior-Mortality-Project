@@ -1,0 +1,7 @@
+# Agent API (Phase C): FastAPI app in text_to_sql/api.py. Pinned for the Docker image.
+fastapi==0.168.0
+uvicorn[standard]==0.56.0
+httpx==0.29.0  # FastAPI TestClient, for tests/test_api.py
+anthropic==2.18.0
+google-cloud-bigquery==3.47.1
+python-dotenv==1.2.4
