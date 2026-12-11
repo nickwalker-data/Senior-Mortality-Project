@@ -2,6 +2,7 @@
 
 [![dbt daily build](https://github.com/nickwalker-data/Senior-Mortality-Project/actions/workflows/dbt-daily.yml/badge.svg)](https://github.com/nickwalker-data/Senior-Mortality-Project/actions/workflows/dbt-daily.yml)
 [![Python CI](https://github.com/nickwalker-data/Senior-Mortality-Project/actions/workflows/python-ci.yml/badge.svg)](https://github.com/nickwalker-data/Senior-Mortality-Project/actions/workflows/python-ci.yml)
+[![Agent API Docker](https://github.com/nickwalker-data/Senior-Mortality-Project/actions/workflows/api-docker.yml/badge.svg)](https://github.com/nickwalker-data/Senior-Mortality-Project/actions/workflows/api-docker.yml)
 
 Did COVID-19 change *who* was dying in the US? This project pulls CDC weekly
 mortality data for 2015–2022, builds a pre-COVID trend baseline for each age
@@ -72,7 +73,7 @@ For the dbt layer: `pip install dbt-bigquery`, set up a BigQuery service-account
 
 ## Tests and CI
 
-The Python code has 71 offline unit tests that finish in about a second. They make no network,
+The Python code has 93 offline unit tests that finish in about a second. They make no network,
 BigQuery or Claude calls and need no credentials.
 
 | File | What it covers |
@@ -80,10 +81,11 @@ BigQuery or Claude calls and need no credentials.
 | `tests/test_scorer.py` | The text-to-SQL scorer: gold-shaped results pass, ±0.4% passes and 2% or double counts fail, exact year and date matching, state names = codes, trick questions, response parsing, and no gold answers or traps leaking into prompts |
 | `tests/test_guardrails.py` | The single-SELECT guardrail: stacked statements are rejected before BigQuery is called (semicolons in strings and identifiers don't count), and a fake client checks that non-SELECT and over-cap queries are refused after the dry run |
 | `tests/test_agent.py` | The text-to-SQL agent, with fake model calls and a fake SQL runner: plan and judge parsing, the verifier's checks, retry and give-up logic, each mode, run summaries, no gold answers in prompts and no credentials in trace logs |
+| `tests/test_api.py` | The agent API, with a fake Claude and BigQuery under the real agent loop: `/health`, answered, declined and failed questions, rows capped at 50, 422 validation, clean 502/503 errors with no traceback, one log line per request, no credentials in logs or responses, and `/metrics` |
 | `tests/test_pull.py` | The cleaning in `cdc_mortality_pull.py`, on tiny hand-made frames: NYC (`YC`) merged into NY, text converted to integers, 53 weeks for MMWR 2020 and 52 otherwise, partial years rejected |
 
 ```
-pip install -r requirements.txt -r text_to_sql/requirements.txt pytest ruff
+pip install -r requirements.txt -r text_to_sql/requirements.txt -r requirements-api.txt pytest ruff
 ruff check .
 pytest -q
 ```
@@ -257,6 +259,76 @@ Same 20 questions, 3 runs per setup. Accuracy is the mean, with the range in bra
 python text_to_sql/run_agent.py --model claude-haiku-4-5 --mode verify --runs 3   # also: plan, full
 ```
 
+## Agent API (Phase C)
+
+`text_to_sql/api.py` serves the best agent setup from Phase A (planner, writer, code verifier, up to 2 retries, no judge) as a small FastAPI app. Spec: [`docs/api_docker_spec.md`](docs/api_docker_spec.md).
+
+| Endpoint | What it does |
+|---|---|
+| `GET /health` | `{"status": "ok", "version": "<git sha or dev>"}`, no external calls |
+| `POST /ask` | `{"question": "...", "model": "claude-haiku-4-5"}` (model optional; `claude-haiku-4-5` or `claude-sonnet-5-5`). Question must be 3–500 characters, otherwise 422 |
+| `GET /metrics` | Requests since start: total, by status, errors, avg and p95 latency, total and avg cost, avg attempts |
+
+`status` is `answered`, `declined` (the agent said the data can't answer it) or `failed` (no SQL passed the checks after retries). A Claude or BigQuery error returns 502, and missing credentials return 503, both as `{"detail": ..., "request_id": ...}` with no stack trace. SQL safety is unchanged: one SELECT statement, dry run first, 100 MB cap.
+
+**Monitoring:** every HTTP request writes one JSON line to `text_to_sql/logs/api_requests.jsonl` (set `API_LOG_PATH` to move it) with request_id, time, method, path, status code, latency, model, outcome, attempts, cost and BigQuery bytes. Each agent step goes to `api_trace.jsonl` in the same folder, tagged with the request_id. Credential values are removed before anything is written. `logs/` is git-ignored.
+
+### Run it locally
+
+```
+pip install -r requirements-api.txt
+uvicorn text_to_sql.api:app --reload
+curl -X POST localhost:8000/ask -H "Content-Type: application/json" -d '{"question": "How many deaths were there in 2020?"}'
+```
+
+Keys come from `ANTHROPIC_API_KEY` and `GOOGLE_APPLICATION_CREDENTIALS`, read from the environment or `.env`.
+
+### Run it in Docker
+
+```
+docker build -t text-to-sql-api .
+docker run --rm -p 8000:8000 \
+  -e ANTHROPIC_API_KEY \
+  -e GOOGLE_APPLICATION_CREDENTIALS=/secrets/bq-key.json \
+  -v /path/to/bq-key.json:/secrets/bq-key.json:ro \
+  text-to-sql-api
+```
+
+The image runs as a non-root user and contains no keys: `.dockerignore` keeps out `.env`, JSON key files, virtualenvs, results and `.git`. `-e ANTHROPIC_API_KEY` with no value passes the key through from your shell. `.github/workflows/api-docker.yml` builds the image on every change and checks it with no keys: `/health` must return 200 and `/ask` must fail cleanly.
+
+### Example (real call, Dec 11, 2026)
+
+A local run with Haiku 4.5 and eval question q1. The answer matches the gold value.
+
+```
+curl -X POST localhost:8000/ask -H "Content-Type: application/json" \
+  -d '{"question": "How many total deaths were there in the United States in 2021?"}'
+```
+
+```json
+{
+  "request_id": "905fdef281c447c0a872c99442925948",
+  "question": "How many total deaths were there in the United States in 2021?",
+  "status": "answered",
+  "sql": "SELECT SUM(deaths) as total_deaths\nFROM `confident-inn-262715.CDC.weekly_deaths_plain`\nWHERE year = 2021\n  AND type = 'Predicted (weighted)'\n  AND jurisdiction = 'United States'",
+  "columns": ["total_deaths"],
+  "rows": [[3457304]],
+  "row_count": 1,
+  "not_available": false,
+  "attempts": 1,
+  "cost_usd": 0.001902,
+  "latency_s": 8.359
+}
+```
+
+Its line in the request log:
+
+```json
+{"request_id": "905fdef281c447c0a872c99442925948", "started_at": "2026-12-11T23:13:02.789094+00:00", "method": "POST", "path": "/ask", "status_code": 200, "latency_s": 8.361, "model": "claude-haiku-4-5", "outcome": "answered", "attempts": 1, "cost_usd": 0.001902, "bq_bytes_processed": 11795350, "error": ""}
+```
+
+The 8.4s includes about 4s of one-time setup on the first request (connecting to Claude and BigQuery and reading the table schema). The agent steps took 4.1s: planner 1.6s, writer 0.9s, BigQuery dry run and query 1.6s.
+
 ## Data source
 
 CDC, *Weekly Counts of Deaths by Jurisdiction and Age* (dataset `y5bj-9g5w`),
@@ -277,3 +349,4 @@ CDC, *Weekly Counts of Deaths by Jurisdiction and Age* (dataset `y5bj-9g5w`),
 - [x] Scheduled runs with GitHub Actions (daily `dbt build` with all data tests; first green run Nov 17, 2026)
 - [x] Text-to-SQL evaluation harness (Claude models, with and without data notes)
 - [x] Natural-language question → SQL agent over the BigQuery weekly deaths table (Phase A: plan, write, verify, retry)
+- [x] Agent API in Docker (Phase C): FastAPI app with per-request monitoring, image built and smoke-tested in CI

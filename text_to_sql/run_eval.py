@@ -308,7 +308,10 @@ def run_sql(bq_client, sql: str) -> dict:
     try:
         job = bq_client.query(sql, job_config=bigquery.QueryJobConfig(
             maximum_bytes_billed=MAX_BYTES_BILLED))
-        out["rows"] = [tuple(r.values()) for r in job.result(timeout=QUERY_TIMEOUT_S)]
+        result = job.result(timeout=QUERY_TIMEOUT_S)
+        out["rows"] = [tuple(r.values()) for r in result]
+        # Column names for the API; the eval and agent CSVs don't use them.
+        out["columns"] = [f.name for f in getattr(result, "schema", None) or []]
     except Exception as e:
         out["error"] = f"query failed: {type(e).__name__}: {str(e)[:300]}"
     out["bq_latency_s"] = round(time.perf_counter() - t0, 3)

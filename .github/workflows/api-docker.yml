@@ -1,0 +1,74 @@
+name: Agent API Docker
+
+# Builds the API image and smoke-tests it with NO keys: /health must answer, and /ask must
+# fail cleanly (JSON error, no stack trace). No secrets, no Claude or BigQuery calls.
+# ruff + pytest (including tests/test_api.py) run in python-ci.yml.
+on:
+  push:
+    paths:
+      - "text_to_sql/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "requirements-api.txt"
+      - ".github/workflows/api-docker.yml"
+  pull_request:
+    paths:
+      - "text_to_sql/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "requirements-api.txt"
+      - ".github/workflows/api-docker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build --build-arg GIT_SHA=${GITHUB_SHA::7} -t text-to-sql-api:ci .
+
+      - name: Start container with no keys
+        run: docker run -d --name api -p 8000:8000 text-to-sql-api:ci
+
+      - name: GET /health returns 200
+        run: |
+          curl --fail --silent --show-error --retry 15 --retry-delay 2 --retry-all-errors \
+            http://localhost:8000/health | tee health.json
+          echo
+          python3 -c "import json; d = json.load(open('health.json')); assert d['status'] == 'ok', d; assert d['version'] == '${GITHUB_SHA::7}', d"
+
+      - name: POST /ask without keys fails cleanly
+        run: |
+          code=$(curl --silent --output ask.json --write-out '%{http_code}' \
+            -X POST http://localhost:8000/ask -H "Content-Type: application/json" \
+            -d '{"question": "How many deaths were there in 2020?"}')
+          echo "HTTP $code"; cat ask.json; echo
+          case "$code" in 502|503) ;; *) echo "expected 502 or 503"; exit 1 ;; esac
+          python3 -c "import json; d = json.load(open('ask.json')); assert d['request_id'] and d['detail'], d"
+          if grep -qi "traceback" ask.json; then echo "stack trace in response"; exit 1; fi
+
+      - name: Request log and /metrics work
+        run: |
+          curl --fail --silent --show-error http://localhost:8000/metrics; echo
+          docker exec api cat text_to_sql/logs/api_requests.jsonl
+
+      - name: Container is healthy (HEALTHCHECK)
+        run: |
+          for i in $(seq 1 40); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' api)
+            echo "health: $status"
+            [ "$status" = healthy ] && exit 0
+            sleep 3
+          done
+          exit 1
+
+      - name: Container logs
+        if: always()
+        run: docker logs api || true
