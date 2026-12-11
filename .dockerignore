@@ -1,0 +1,19 @@
+# Never send secrets or bulky local files to the Docker build.
+.env
+.env.*
+**/*.json
+!text_to_sql/eval_set.json
+.venv*
+venv/
+results/
+text_to_sql/results/
+logs/
+**/logs/
+.git
+.github
+__pycache__/
+**/__pycache__/
+**/*.pyc
+**/*.csv
+**/*.png
+cdc_dbt/
