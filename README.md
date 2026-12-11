@@ -296,32 +296,38 @@ docker run --rm -p 8000:8000 \
 
 The image runs as a non-root user and contains no keys: `.dockerignore` keeps out `.env`, JSON key files, virtualenvs, results and `.git`. `-e ANTHROPIC_API_KEY` with no value passes the key through from your shell. `.github/workflows/api-docker.yml` builds the image on every change and checks it with no keys: `/health` must return 200 and `/ask` must fail cleanly.
 
-### Example
+### Example (real call, Dec 11, 2026)
 
-Request:
+A local run with Haiku 4.5 and eval question q1. The answer matches the gold value.
 
 ```
-POST /ask
-{"question": "How many deaths were there in 2020?"}
+curl -X POST localhost:8000/ask -H "Content-Type: application/json" \
+  -d '{"question": "How many total deaths were there in the United States in 2021?"}'
 ```
-
-Response shape (values are illustrative, not from a real call):
 
 ```json
 {
-  "request_id": "3f2b9c0e5d7a4e1b8c6d2a9f0e1b7c4d",
-  "question": "How many deaths were there in 2020?",
+  "request_id": "905fdef281c447c0a872c99442925948",
+  "question": "How many total deaths were there in the United States in 2021?",
   "status": "answered",
-  "sql": "SELECT SUM(deaths) AS total_deaths FROM ... WHERE ...",
+  "sql": "SELECT SUM(deaths) as total_deaths\nFROM `confident-inn-262715.CDC.weekly_deaths_plain`\nWHERE year = 2021\n  AND type = 'Predicted (weighted)'\n  AND jurisdiction = 'United States'",
   "columns": ["total_deaths"],
-  "rows": [[3390000]],
+  "rows": [[3457304]],
   "row_count": 1,
   "not_available": false,
   "attempts": 1,
-  "cost_usd": 0.0029,
-  "latency_s": 4.6
+  "cost_usd": 0.001902,
+  "latency_s": 8.359
 }
 ```
+
+Its line in the request log:
+
+```json
+{"request_id": "905fdef281c447c0a872c99442925948", "started_at": "2026-12-11T23:13:02.789094+00:00", "method": "POST", "path": "/ask", "status_code": 200, "latency_s": 8.361, "model": "claude-haiku-4-5", "outcome": "answered", "attempts": 1, "cost_usd": 0.001902, "bq_bytes_processed": 11795350, "error": ""}
+```
+
+The 8.4s includes about 4s of one-time setup on the first request (connecting to Claude and BigQuery and reading the table schema). The agent steps took 4.1s: planner 1.6s, writer 0.9s, BigQuery dry run and query 1.6s.
 
 ## Data source
 
