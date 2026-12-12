@@ -16,6 +16,33 @@ BASE_WHERE = (
     f"AND year between '{YEARS[0]}' and '{YEARS[1]}'"
 )
 
+# National deaths by Year x Age group (CDC's server does the GROUP BY).
+NATIONAL_QUERY: dict[str, str | int] = {
+    "$select": "year, age_group, sum(number_of_deaths) as deaths",
+    "$where": BASE_WHERE + " AND jurisdiction='United States'",
+    "$group": "year, age_group",
+    "$order": "year, age_group",
+    "$limit": 5000,
+}
+
+# 65+ deaths by State x Year (50 states + DC).
+_AGE_LIST = ",".join(f"'{a}'" for a in SENIOR_GROUPS)
+STATES_QUERY: dict[str, str | int] = {
+    "$select": "state_abbreviation, jurisdiction, year, sum(number_of_deaths) as deaths",
+    "$where": BASE_WHERE + f" AND age_group in({_AGE_LIST})"
+              " AND jurisdiction!='United States' AND state_abbreviation!='PR'",
+    "$group": "state_abbreviation, jurisdiction, year",
+    "$limit": 50000,
+}
+
+# Weeks per year: distinct week-ending dates per year.
+WEEK_DATES_QUERY: dict[str, str | int] = {
+    "$select": "year, week_ending_date",
+    "$where": BASE_WHERE,
+    "$group": "year, week_ending_date",
+    "$limit": 5000,
+}
+
 
 def soql(params: dict[str, str | int]) -> pd.DataFrame:
     """Send one GET request with SoQL parameters and return a DataFrame."""
@@ -76,32 +103,10 @@ def main() -> None:
     print("Columns:", list(sample.columns))
     print(sample.T, "\n")
 
-    # --- Step 2a: national deaths by Year x Age group (CDC's server does the GROUP BY) ---
-    national = soql({
-        "$select": "year, age_group, sum(number_of_deaths) as deaths",
-        "$where": BASE_WHERE + " AND jurisdiction='United States'",
-        "$group": "year, age_group",
-        "$order": "year, age_group",
-        "$limit": 5000,
-    })
-
-    # --- Step 2b: 65+ deaths by State x Year (50 states + DC) ---
-    age_list = ",".join(f"'{a}'" for a in SENIOR_GROUPS)
-    states = soql({
-        "$select": "state_abbreviation, jurisdiction, year, sum(number_of_deaths) as deaths",
-        "$where": BASE_WHERE + f" AND age_group in({age_list})"
-                  " AND jurisdiction!='United States' AND state_abbreviation!='PR'",
-        "$group": "state_abbreviation, jurisdiction, year",
-        "$limit": 50000,
-    })
-
-    # --- Step 2c: weeks per year (count distinct week-ending dates per year) ---
-    week_dates = soql({
-        "$select": "year, week_ending_date",
-        "$where": BASE_WHERE,
-        "$group": "year, week_ending_date",
-        "$limit": 5000,
-    })
+    # --- Step 2a/2b/2c: national, state 65+ and week-date pulls (queries defined above) ---
+    national = soql(NATIONAL_QUERY)
+    states = soql(STATES_QUERY)
+    week_dates = soql(WEEK_DATES_QUERY)
     weeks = weeks_per_year(week_dates)
 
     # --- Step 3: clean with pandas (API returns text -> convert to numbers) ---

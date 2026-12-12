@@ -1,6 +1,8 @@
 name: Python CI
 
 # Offline lint + unit tests. No secrets, no network calls to CDC, BigQuery or Claude.
+# tests/test_orchestration.py builds the dbt manifest with an offline `dbt parse`
+# (cdc_dbt/ci profile, dummy key path), so it needs no credentials either.
 on:
   push:
     paths:
@@ -8,6 +10,7 @@ on:
       - "tests/**"
       - "pyproject.toml"
       - "**requirements*.txt"
+      - "cdc_dbt/**"
       - ".github/workflows/python-ci.yml"
   pull_request:
     paths:
@@ -15,6 +18,7 @@ on:
       - "tests/**"
       - "pyproject.toml"
       - "**requirements*.txt"
+      - "cdc_dbt/**"
       - ".github/workflows/python-ci.yml"
   workflow_dispatch:
 
@@ -38,14 +42,18 @@ jobs:
             requirements.txt
             text_to_sql/requirements.txt
             requirements-api.txt
+            requirements-orchestration.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -r text_to_sql/requirements.txt -r requirements-api.txt "pytest>=9,<10" "ruff==0.17.6"
+          pip install -r requirements.txt -r text_to_sql/requirements.txt -r requirements-api.txt \
+            -r requirements-orchestration.txt "pytest>=9,<10" "ruff==0.17.6"
 
       - name: Lint (ruff)
         run: ruff check .
 
       - name: Unit tests (pytest)
-        run: pytest -q
+        env:
+          DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+        run: pytest -q -rs   # -rs lists any skipped test, so a silent skip is visible
