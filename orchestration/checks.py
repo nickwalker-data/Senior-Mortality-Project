@@ -44,11 +44,43 @@ def freshness_check(newest_week: date, today: date,
                          "max_age_days": max_age_days})
 
 
-def load_checks(staging_rows: int, csv_rows: int, null_deaths: int) -> list[CheckOutcome]:
+# BigQuery reports legacy and standard SQL names for the same type.
+_TYPE_ALIASES = {"INTEGER": "INT64", "FLOAT": "FLOAT64", "BOOLEAN": "BOOL", "RECORD": "STRUCT"}
+
+Schema = list[tuple[str, str]]
+
+
+def _normalize(schema: Schema) -> Schema:
+    return [(name, _TYPE_ALIASES.get(kind.upper(), kind.upper())) for name, kind in schema]
+
+
+def schema_check(staging: Schema, target: Schema | None) -> CheckOutcome:
+    """Staging columns (names, order and types) must match the existing real table.
+
+    A missing real table has nothing to protect, so it passes (and says so in metadata).
+    """
+    if target is None:
+        return CheckOutcome("staging_schema_matches_target", True,
+                            {"target_exists": False, "staging": _fmt(staging)})
+    passed = _normalize(staging) == _normalize(target)
+    return CheckOutcome("staging_schema_matches_target", passed,
+                        {"target_exists": True, "staging": _fmt(staging), "target": _fmt(target)})
+
+
+def _fmt(schema: Schema) -> str:
+    return ", ".join(f"{name} {kind}" for name, kind in _normalize(schema))
+
+
+def load_checks(staging_rows: int, csv_rows: int, null_deaths: int,
+                staging_schema: Schema | None = None,
+                target_schema: Schema | None = None) -> list[CheckOutcome]:
     """Blocking checks on a BigQuery staging table before it replaces the real table."""
-    return [
+    outcomes = [
         CheckOutcome("staging_row_count_matches_csv", staging_rows == csv_rows,
                      {"staging_rows": staging_rows, "csv_rows": csv_rows}),
         CheckOutcome("staging_no_null_deaths", null_deaths == 0,
                      {"null_deaths": null_deaths}),
     ]
+    if staging_schema is not None:
+        outcomes.append(schema_check(staging_schema, target_schema))
+    return outcomes

@@ -58,7 +58,8 @@ OUTPUT_FILES = {
 
 EXTRACT_CHECKS = ("national_row_count", "state_row_count", "deaths_2015_ages_25_44")
 FRESHNESS_CHECK = "cdc_data_freshness"
-LOAD_CHECKS = ("staging_row_count_matches_csv", "staging_no_null_deaths")
+LOAD_CHECKS = ("staging_row_count_matches_csv", "staging_no_null_deaths",
+               "staging_schema_matches_target")
 
 
 class BigQueryClient(ConfigurableResource):

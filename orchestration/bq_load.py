@@ -1,6 +1,7 @@
 """Load a CSV into a BigQuery _staging table, check it, then replace the real table.
 
 The real table is only touched by the final copy job, which runs after every check passes.
+Checks: row count vs CSV, no NULL deaths, and column names/types equal to the real table.
 If a check fails, LoadCheckError is raised and the real table is left as it was.
 """
 
@@ -10,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
+from google.api_core.exceptions import NotFound
 from google.cloud import bigquery
 
 from orchestration.checks import CheckOutcome, load_checks
@@ -80,9 +82,19 @@ def table_id(project: str, name: str) -> str:
     return f"{project}.{DATASET}.{name}"
 
 
+def table_schema(client, full_id: str, missing_ok: bool = False) -> list[tuple[str, str]] | None:
+    """[(column, type), ...] of a BigQuery table; None if it doesn't exist and missing_ok."""
+    try:
+        return [(f.name, f.field_type) for f in client.get_table(full_id).schema]
+    except NotFound:
+        if missing_ok:
+            return None
+        raise
+
+
 def load_with_checks(client, table: LoadTable, project: str = DEFAULT_PROJECT,
                      csv_path: Path | None = None) -> LoadResult:
-    """CSV -> staging (WRITE_TRUNCATE) -> checks -> copy staging over the real table."""
+    """CSV -> staging (WRITE_TRUNCATE) -> checks (rows, NULLs, schema) -> replace real table."""
     csv_path = csv_path or table.csv_path
     csv_rows = len(pd.read_csv(csv_path))
     staging_id = table_id(project, table.staging)
@@ -105,7 +117,9 @@ def load_with_checks(client, table: LoadTable, project: str = DEFAULT_PROJECT,
     row = next(iter(check_job.result()))
     job_ids = {"load": load_job.job_id, "check": check_job.job_id}
     outcomes = load_checks(staging_rows=int(row["n"]), csv_rows=csv_rows,
-                           null_deaths=int(row["null_deaths"]))
+                           null_deaths=int(row["null_deaths"]),
+                           staging_schema=table_schema(client, staging_id),
+                           target_schema=table_schema(client, target_id, missing_ok=True))
     if not all(o.passed for o in outcomes):
         raise LoadCheckError(table, outcomes, job_ids)
 

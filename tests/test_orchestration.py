@@ -8,6 +8,7 @@ import json
 import os
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -37,7 +38,12 @@ from orchestration.assets import (  # noqa: E402
     run_extract,
 )
 from orchestration.bq_load import TABLES, LoadCheckError, load_with_checks  # noqa: E402
-from orchestration.checks import extract_checks, freshness_check, load_checks  # noqa: E402
+from orchestration.checks import (  # noqa: E402
+    extract_checks,
+    freshness_check,
+    load_checks,
+    schema_check,
+)
 from orchestration.dbt_project import write_dbt_run_records  # noqa: E402
 from orchestration.definitions import defs  # noqa: E402
 from orchestration.run_log import RUN_LOG_FIELDS, RunRecord, track, write_record  # noqa: E402
@@ -110,15 +116,36 @@ class FakeJob:
 class FakeBigQuery:
     """Records calls. Staging row counts come from the loaded file unless overridden."""
 
-    def __init__(self, staging_rows_delta: int = 0, null_deaths: int = 0):
+    def __init__(self, staging_rows_delta: int = 0, null_deaths: int = 0,
+                 target_schema: list[tuple[str, str]] | None | str = "same"):
+        """target_schema: "same" = real table matches staging (with legacy INTEGER names),
+        None = real table doesn't exist, or an explicit [(name, type), ...]."""
         self.calls: list[tuple] = []
         self.loaded_rows: dict[str, int] = {}
+        self.schemas: dict[str, list] = {}
         self.staging_rows_delta = staging_rows_delta
         self.null_deaths = null_deaths
+        self.target_schema = target_schema
+
+    def get_table(self, table_id):
+        from google.api_core.exceptions import NotFound
+        from google.cloud import bigquery
+
+        if table_id.endswith("_staging"):
+            schema = self.schemas[table_id]
+        elif self.target_schema is None:
+            raise NotFound(table_id)
+        elif self.target_schema == "same":
+            schema = [(n, "INTEGER" if t == "INT64" else t) for n, t in self.last_schema]
+        else:
+            schema = self.target_schema
+        return SimpleNamespace(schema=[bigquery.SchemaField(n, t) for n, t in schema])
 
     def load_table_from_file(self, f, table_id, job_config):
         rows = len(f.read().decode().strip().splitlines()) - job_config.skip_leading_rows
         self.loaded_rows[table_id] = rows
+        self.schemas[table_id] = [(f.name, f.field_type) for f in job_config.schema]
+        self.last_schema = self.schemas[table_id]   # the real table checked next is this one's
         self.calls.append(("load", table_id))
         return FakeJob(f"load-{len(self.calls)}", output_bytes=rows * 10)
 
@@ -265,12 +292,23 @@ def test_load_writes_staging_first_then_replaces_real_table(csv_file):
     assert result.rows == 3
     assert result.bytes_processed == 30 + 1234
     assert set(result.job_ids) == {"load", "check", "copy"}
-    assert all(o.passed for o in result.outcomes)
+    assert [o.name for o in result.outcomes] == [
+        "staging_row_count_matches_csv", "staging_no_null_deaths", "staging_schema_matches_target"]
+    assert all(o.passed for o in result.outcomes)    # INTEGER and INT64 count as the same type
+
+
+STATE_SCHEMA = [("State", "STRING"), ("StateName", "STRING"), ("Year", "INTEGER"),
+                ("Deaths65Plus", "INTEGER")]
 
 
 @pytest.mark.parametrize("client, failed", [
     (FakeBigQuery(staging_rows_delta=-1), "staging_row_count_matches_csv"),
     (FakeBigQuery(null_deaths=2), "staging_no_null_deaths"),
+    (FakeBigQuery(target_schema=[*STATE_SCHEMA[:3], ("Deaths65Plus", "FLOAT")]),
+     "staging_schema_matches_target"),                       # type changed
+    (FakeBigQuery(target_schema=[*STATE_SCHEMA[:3], ("Deaths_65_Plus", "INTEGER")]),
+     "staging_schema_matches_target"),                       # column renamed
+    (FakeBigQuery(target_schema=STATE_SCHEMA[:3]), "staging_schema_matches_target"),  # dropped
 ])
 def test_load_leaves_real_table_untouched_when_checks_fail(csv_file, client, failed):
     with pytest.raises(LoadCheckError) as err:
@@ -278,6 +316,23 @@ def test_load_leaves_real_table_untouched_when_checks_fail(csv_file, client, fai
     assert not any(call[0] == "copy" for call in client.calls)
     assert failed in str(err.value) and "left unchanged" in str(err.value)
     assert [o.name for o in err.value.outcomes if not o.passed] == [failed]
+
+
+def test_load_creates_real_table_when_it_does_not_exist(csv_file):
+    client = FakeBigQuery(target_schema=None)
+    result = load_with_checks(client, TABLES["us_deaths_by_age_year"], project="p",
+                              csv_path=csv_file)
+    schema = next(o for o in result.outcomes if o.name == "staging_schema_matches_target")
+    assert schema.passed and schema.metadata["target_exists"] is False
+    assert client.calls[-1][0] == "copy"
+
+
+def test_schema_mismatch_message_shows_both_schemas():
+    outcome = schema_check([("Year", "INT64"), ("Deaths", "STRING")],
+                           [("Year", "INTEGER"), ("Deaths", "INTEGER")])
+    assert not outcome.passed
+    assert outcome.metadata == {"target_exists": True, "staging": "Year INT64, Deaths STRING",
+                                "target": "Year INT64, Deaths INT64"}
 
 
 def test_load_checks_values():
@@ -322,7 +377,8 @@ def test_stale_data_does_not_block_the_loads(monkeypatch, tmp_outputs, run_log_p
     load = next(line for line in lines if line["asset"] == "bq_state_deaths_65plus")
     assert load["rows"] == 408 and load["bytes_processed"] == 4080 + 1234
     assert load["check_results"] == {"staging_row_count_matches_csv": "passed",
-                                     "staging_no_null_deaths": "passed"}
+                                     "staging_no_null_deaths": "passed",
+                                     "staging_schema_matches_target": "passed"}
 
 
 # --- 6. JSONL run log -------------------------------------------------------------------------
