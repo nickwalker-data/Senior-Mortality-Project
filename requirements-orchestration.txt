@@ -1,0 +1,10 @@
+# Dagster orchestration of the CDC pipeline (orchestration/). Pinned.
+dagster==1.13.33
+dagster-webserver==1.13.33
+dagster-dbt==0.29.33
+dbt-core==1.12.8
+dbt-bigquery==1.12.5  # inside the dbt workflow's range (>=1.8,<2)
+google-cloud-bigquery==3.47.1
+pandas==3.1.2
+requests==2.34.2
+python-dotenv==1.2.4
