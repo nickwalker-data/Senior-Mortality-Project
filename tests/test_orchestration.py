@@ -441,3 +441,31 @@ def test_dbt_run_results_become_one_line_per_model(run_log_path, monkeypatch):
     assert lines["fct_b"]["status"] == "failed"
     assert lines["fct_b"]["check_results"] == {"assert_b": "skipped"}
     assert SECRET not in run_log_path.read_text(encoding="utf-8")
+
+
+# --- dbt profile fallback ---------------------------------------------------------------------
+
+def test_profiles_dir_prefers_env_then_home_then_repo_ci_profile(tmp_path):
+    from orchestration.dbt_project import CI_PROFILES_DIR, resolve_profiles_dir
+
+    assert resolve_profiles_dir({"DBT_PROFILES_DIR": str(tmp_path)}, tmp_path) == tmp_path
+    assert resolve_profiles_dir({}, tmp_path) == CI_PROFILES_DIR          # no ~/.dbt
+    (tmp_path / ".dbt").mkdir()
+    (tmp_path / ".dbt" / "profiles.yml").write_text("cdc_dbt: {}\n")
+    assert resolve_profiles_dir({}, tmp_path) == tmp_path / ".dbt"
+
+
+def test_ci_profile_reuses_google_credentials_path_as_dbt_keyfile(tmp_path):
+    from orchestration.dbt_project import CI_PROFILES_DIR, configure_dbt_env
+
+    env = {"GOOGLE_APPLICATION_CREDENTIALS": "/keys/bq.json"}
+    configure_dbt_env(CI_PROFILES_DIR, env)
+    assert env["DBT_KEYFILE"] == "/keys/bq.json"
+
+    env = {"GOOGLE_APPLICATION_CREDENTIALS": "/keys/bq.json", "DBT_KEYFILE": "/ci/key.json"}
+    configure_dbt_env(CI_PROFILES_DIR, env)                               # explicit value wins
+    assert env["DBT_KEYFILE"] == "/ci/key.json"
+
+    env = {"GOOGLE_APPLICATION_CREDENTIALS": "/keys/bq.json"}
+    configure_dbt_env(tmp_path, env)                                      # a user's own profile
+    assert "DBT_KEYFILE" not in env

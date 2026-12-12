@@ -31,6 +31,7 @@ shifted toward working-age adults.
 | 2. Load + SQL | Google BigQuery | Loads both CSVs into BigQuery (dataset `CDC`) and compares deaths with a 2015–2019 baseline using CTEs and joins. |
 | 3. Model | `cdc_trend_analysis.py` | Fits a 2015–2019 linear trend per age group (statsmodels OLS) on deaths scaled to a 52-week basis, projects expected deaths for 2020–2022 scaled to each year's week count, computes excess deaths with NumPy, and charts actual vs expected with matplotlib. |
 | 4. Transform + test | `cdc_dbt/` (dbt on BigQuery) | Rebuilds the analysis as tested SQL models: staging views over the raw tables, an excess-deaths mart that fits the same week-adjusted trend in SQL, a state-level 65+ mart with a within-year rank, and a dashboard mart shaped for Tableau. 58 automated data tests run on every build. |
+| 5. Orchestrate | `orchestration/` (Dagster) | Runs steps 1, 2 and 4 as one job, in order: pull, load into BigQuery through checked staging tables, then `dbt build`. Logs every step. See [Orchestration (Dagster)](#orchestration-dagster). |
 
 ### dbt layer
 
@@ -71,9 +72,92 @@ python cdc_trend_analysis.py
 
 For the dbt layer: `pip install dbt-bigquery`, set up a BigQuery service-account profile in `~/.dbt/profiles.yml` (kept outside this repo), then from `cdc_dbt/` run `dbt build`.
 
+## Orchestration (Dagster)
+
+`orchestration/` runs the pipeline as one Dagster job, `cdc_pipeline_job`. Each step waits for the
+one before it, and checks stop bad data before it reaches the marts. Spec:
+[`docs/dagster_spec.md`](docs/dagster_spec.md).
+
+```
+cdc_extract ─┬─► bq_us_deaths_by_age_year ──► stg_us_deaths_by_age_year ──► fct_excess_deaths_by_age ─┐
+             ├─► bq_state_deaths_65plus ────► stg_state_deaths_65plus ────► fct_state_65plus_excess ──┴─► mart_senior_dashboard
+             └─► cdc_weeks_per_year (dbt seed)
+```
+
+- `cdc_extract` calls the functions in `cdc_mortality_pull.py` and writes the same three CSVs.
+- Each load asset loads its CSV into `CDC.<table>_staging`. A copy job replaces the real table
+  only after every check on the staging table passes. If a check fails, the real table is left
+  as it was and the run fails, naming the check.
+- The dbt models and their tests are assets too (`dagster-dbt`). `source('cdc', ...)` points at
+  the load assets, so dbt runs only after both loads succeed.
+
+| Step | Check | If it fails |
+|---|---|---|
+| Extract | 48 national rows, 408 state rows, 2015 ages 25–44 = 124,889 | Run stops. CSVs aren't written and the loads don't run |
+| Extract | Newest CDC week is at most 21 days old | Warning only |
+| Load | Staging rows = CSV rows, no NULL deaths, column names and types match the real table | Run stops. The real table isn't replaced |
+| dbt | All 58 dbt tests, inside `dbt build` | Run fails |
+
+- **The freshness check warns on every run.** CDC stopped updating this series in September 2023
+  (newest week 2023-09-16), so it is a warning and never stops the run.
+- **`CDC.weekly_deaths_plain` was uploaded by hand and isn't part of the pipeline.** The star schema
+  reads it, and Dagster shows it as an external source that no step writes.
+
+**Monitoring:** every asset and check records rows, duration, bytes and status in the Dagster UI.
+Each run also appends one JSON line per asset to `orchestration/logs/pipeline_runs.jsonl` (set
+`PIPELINE_LOG_PATH` to move it): run_id, asset, started_at (UTC), duration_s, status
+(success, failed or skipped), rows, bytes_processed, check_results and a short error. Credential
+values are removed before anything is written, and `logs/` is git-ignored.
+
+### Run it
+
+```
+pip install -r requirements-orchestration.txt
+dagster dev -m orchestration.definitions                                   # UI at http://localhost:3000
+dagster job execute -m orchestration.definitions -j cdc_pipeline_job      # one run, no UI
+```
+
+In the UI, open **Assets** and click **Materialize all**, or open **Jobs → cdc_pipeline_job** and
+click **Launch run**. BigQuery credentials come from `GOOGLE_APPLICATION_CREDENTIALS` (environment
+or `.env`). dbt uses `DBT_PROFILES_DIR` if it is set, then `~/.dbt/profiles.yml`. If neither exists,
+it uses `cdc_dbt/ci/profiles.yml` with the same key file. A daily schedule, `cdc_pipeline_daily`,
+is defined but switched off. `dbt-daily.yml` is still the scheduled build.
+
+### First real run (Dec 11, 2026)
+
+Before the first run, both raw tables were copied to `CDC.*_backup` tables. Run
+`99d2a90f-9520-43bf-9cf1-8af49cedfa41` took 77 seconds from start to finish. Every blocking check
+passed and the freshness check warned. dbt reported `PASS=69 ERROR=0` (10 models, 1 seed and 58
+tests). Both real tables were replaced with the same rows as before: comparing them with the
+backups found 0 differing rows.
+
+| Asset | Duration (s) | Rows | Bytes processed |
+|---|---|---|---|
+| `cdc_extract` | 9.4 | 456 | – |
+| `bq_us_deaths_by_age_year` | 8.163 | 48 | 1,568 |
+| `bq_state_deaths_65plus` | 6.227 | 408 | 15,776 |
+| `cdc_weeks_per_year` (seed) | 4.571 | 8 | – |
+| `dim_age_group` | 3.271 | 6 | 8,509,186 |
+| `dim_state` | 2.425 | 53 | 8,567,238 |
+| `dim_date` | 3.244 | 454 | 11,029,826 |
+| `fct_deaths` (incremental) | 5.956 | 2,555 | 3,716,944 |
+| `fct_excess_deaths_by_age` | 2.759 | 48 | 1,312 |
+| `fct_state_65plus_excess` | 2.839 | 408 | 12,640 |
+| `mart_senior_dashboard` | 2.12 | 440 | 31,552 |
+
+The three staging views took 1.65–1.86 s each and processed 0 bytes. In total the run log shows
+31,886,042 bytes processed. As in the incremental section above, the `fct_deaths` figure is only the
+MERGE, not the temp-table query before it.
+
+One line of the run log, for a load:
+
+```json
+{"run_id": "99d2a90f-9520-43bf-9cf1-8af49cedfa41", "asset": "bq_us_deaths_by_age_year", "started_at": "2026-12-12T02:25:27.930925+00:00", "duration_s": 8.163, "status": "success", "rows": 48, "bytes_processed": 1568, "check_results": {"staging_row_count_matches_csv": "passed", "staging_no_null_deaths": "passed", "staging_schema_matches_target": "passed"}, "error": ""}
+```
+
 ## Tests and CI
 
-The Python code has 93 offline unit tests that finish in about a second. They make no network,
+The Python code has 117 offline unit tests that finish in a few seconds. They make no network,
 BigQuery or Claude calls and need no credentials.
 
 | File | What it covers |
@@ -82,10 +166,11 @@ BigQuery or Claude calls and need no credentials.
 | `tests/test_guardrails.py` | The single-SELECT guardrail: stacked statements are rejected before BigQuery is called (semicolons in strings and identifiers don't count), and a fake client checks that non-SELECT and over-cap queries are refused after the dry run |
 | `tests/test_agent.py` | The text-to-SQL agent, with fake model calls and a fake SQL runner: plan and judge parsing, the verifier's checks, retry and give-up logic, each mode, run summaries, no gold answers in prompts and no credentials in trace logs |
 | `tests/test_api.py` | The agent API, with a fake Claude and BigQuery under the real agent loop: `/health`, answered, declined and failed questions, rows capped at 50, 422 validation, clean 502/503 errors with no traceback, one log line per request, no credentials in logs or responses, and `/metrics` |
+| `tests/test_orchestration.py` | The Dagster pipeline, with a fake CDC pull and a fake BigQuery client: definitions load, the asset order (extract, then loads, then dbt), extract checks on good and bad frames, staging written first and the real table replaced only when row, NULL and schema checks pass, the freshness warning not blocking, the dbt profile fallback, and one run-log line per asset with no credentials in it. The dbt manifest comes from an offline `dbt parse` |
 | `tests/test_pull.py` | The cleaning in `cdc_mortality_pull.py`, on tiny hand-made frames: NYC (`YC`) merged into NY, text converted to integers, 53 weeks for MMWR 2020 and 52 otherwise, partial years rejected |
 
 ```
-pip install -r requirements.txt -r text_to_sql/requirements.txt -r requirements-api.txt pytest ruff
+pip install -r requirements.txt -r text_to_sql/requirements.txt -r requirements-api.txt -r requirements-orchestration.txt pytest ruff
 ruff check .
 pytest -q
 ```
@@ -93,7 +178,7 @@ pytest -q
 `python text_to_sql/run_eval.py --self-test` runs the scorer and guardrail tests without pytest.
 Ruff (rules E, F, I, B; line length 100) is configured in `pyproject.toml`.
 `.github/workflows/python-ci.yml` runs ruff and pytest on Python 3.11 for every push or pull request
-that changes Python code, tests, `pyproject.toml` or a requirements file. It uses no secrets.
+that changes Python code, tests, the dbt project, `pyproject.toml` or a requirements file. It uses no secrets.
 
 ## Star schema (weekly grain)
 
@@ -350,3 +435,4 @@ CDC, *Weekly Counts of Deaths by Jurisdiction and Age* (dataset `y5bj-9g5w`),
 - [x] Text-to-SQL evaluation harness (Claude models, with and without data notes)
 - [x] Natural-language question → SQL agent over the BigQuery weekly deaths table (Phase A: plan, write, verify, retry)
 - [x] Agent API in Docker (Phase C): FastAPI app with per-request monitoring, image built and smoke-tested in CI
+- [x] Dagster orchestration: pull, load through checked staging tables, and dbt build as one logged job (first real run Dec 11, 2026)

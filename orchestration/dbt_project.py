@@ -17,8 +17,38 @@ from orchestration.bq_load import REPO_ROOT, TABLES
 from orchestration.run_log import RunRecord, write_record
 
 DBT_DIR = REPO_ROOT / "cdc_dbt"
-# Profiles come from DBT_PROFILES_DIR (CI: cdc_dbt/ci), otherwise ~/.dbt as for a local dbt build.
-PROFILES_DIR = Path(os.environ.get("DBT_PROFILES_DIR") or Path.home() / ".dbt").resolve()
+CI_PROFILES_DIR = DBT_DIR / "ci"
+
+
+def resolve_profiles_dir(env: Mapping[str, str], home: Path) -> Path:
+    """DBT_PROFILES_DIR if set; else ~/.dbt if it has a profiles.yml; else the repo's CI profile.
+
+    The CI profile reads the key path from DBT_KEYFILE (see configure_dbt_env).
+    """
+    if env.get("DBT_PROFILES_DIR"):
+        return Path(env["DBT_PROFILES_DIR"]).resolve()
+    if (home / ".dbt" / "profiles.yml").exists():
+        return home / ".dbt"
+    return CI_PROFILES_DIR
+
+
+def configure_dbt_env(profiles_dir: Path, env: dict[str, str] = os.environ) -> None:
+    """With the CI profile, reuse GOOGLE_APPLICATION_CREDENTIALS (env or .env) as DBT_KEYFILE.
+
+    Only the path is copied, never printed; run_log.redact() removes both variables' values.
+    """
+    if profiles_dir.resolve() != CI_PROFILES_DIR.resolve() or env.get("DBT_KEYFILE"):
+        return
+    if not env.get("GOOGLE_APPLICATION_CREDENTIALS") and env is os.environ:
+        from dotenv import load_dotenv
+
+        load_dotenv(REPO_ROOT / ".env", override=False)
+    if env.get("GOOGLE_APPLICATION_CREDENTIALS"):
+        env["DBT_KEYFILE"] = env["GOOGLE_APPLICATION_CREDENTIALS"]
+
+
+PROFILES_DIR = resolve_profiles_dir(os.environ, Path.home())
+configure_dbt_env(PROFILES_DIR)
 
 # dbt from PATH, else next to this Python (a venv that was not activated).
 DBT_EXECUTABLE = (shutil.which("dbt") or shutil.which("dbt", path=str(Path(sys.executable).parent))
